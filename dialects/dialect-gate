@@ -287,6 +287,225 @@ def cmd_corpus(a):
     return 0
 
 
+# ---- runners ----
+#
+# A runner is one way to ask one model one question in a fresh context. No runner may reach a metered API: hosted
+# models are reached only through a subscription's own command-line client.
+
+Reply = collections.namedtuple("Reply", "text input_tokens output_tokens error")
+METERED_HOSTS = ("api.openai.com", "api.anthropic.com", "openrouter.ai")
+SCRUBBED_PREFIXES = ("AGENTDECK_", "AGENT_MAIL_", "CLAUDE_JOB")
+DEFAULT_TIMEOUT = 600
+PARSES = ("text", "claude-json")
+
+
+def failed(error):
+    return Reply("", None, None, error)
+
+
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def parse_claude_json(stdout):
+    """The reply in the JSON that `claude -p --output-format json` prints. Input tokens are the uncached, the
+    cache-creation and the cache-read ones together: all three are read by the model."""
+    try:
+        data = json.loads(stdout)
+        if not isinstance(data, dict) or not isinstance(data.get("result"), str):
+            return failed("bad output")
+    except ValueError:
+        return failed("bad output")
+    if data.get("is_error"):
+        return failed("cli error")
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    parts = [_count(usage.get(k)) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")]
+    return Reply(data["result"], None if parts[0] is None else sum(p or 0 for p in parts), _count(usage.get("output_tokens")), None)
+
+
+class CmdRunner:
+    """A command that takes the prompt on standard input and prints the answer."""
+
+    def __init__(self, model, argv, parse, timeout):
+        self.model, self.argv, self.parse, self.timeout = model, argv, parse, timeout
+
+    def call(self, prompt):
+        import subprocess
+        import tempfile
+        env = {k: v for k, v in os.environ.items() if not k.startswith(SCRUBBED_PREFIXES)}
+        with tempfile.TemporaryDirectory(prefix="dialect-gate-") as cwd:
+            try:
+                done = subprocess.run(self.argv, input=prompt, capture_output=True, text=True, timeout=self.timeout, cwd=cwd, env=env)
+            except subprocess.TimeoutExpired:
+                return failed("timeout")
+            except FileNotFoundError:
+                return failed("not found")
+            except OSError as e:
+                return failed(f"could not run: {e.strerror}")
+        if done.returncode != 0:
+            return failed(f"exit {done.returncode}")
+        if self.parse == "claude-json":
+            return parse_claude_json(done.stdout)
+        return Reply(done.stdout.strip(), None, None, None)
+
+
+class OpenAIRunner:
+    """An OpenAI-compatible chat-completions server, for local models."""
+
+    def __init__(self, model, base_url, key_env, timeout):
+        self.model, self.base_url, self.key_env, self.timeout = model, base_url.rstrip("/"), key_env, timeout
+
+    def call(self, prompt):
+        import socket
+        import urllib.error
+        import urllib.request
+        headers = {"Content-Type": "application/json"}
+        if self.key_env:
+            key = os.environ.get(self.key_env, "")
+            if not key:
+                return failed("key variable unset")
+            headers["Authorization"] = f"Bearer {key}"
+        body = json.dumps({"model": self.model, "messages": [{"role": "user", "content": prompt}], "temperature": 0}).encode()
+        request = urllib.request.Request(self.base_url + "/chat/completions", data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as e:
+            return failed(f"http {e.code}")
+        except (socket.timeout, TimeoutError):
+            return failed("timeout")
+        except (urllib.error.URLError, OSError) as e:
+            return failed("timeout" if isinstance(getattr(e, "reason", None), (socket.timeout, TimeoutError)) else "unreachable")
+        try:
+            data = json.loads(raw)
+            text = data["choices"][0]["message"]["content"]
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return failed("bad response")
+        if not isinstance(text, str):
+            return failed("bad response")
+        return Reply(text, _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens")), None)
+
+
+class FakeRunner:
+    """A scripted model, for the self-test: FN maps a prompt to its answer, and .calls counts the calls made."""
+
+    def __init__(self, model, fn, tokens_per_char=None):
+        self.model, self.fn, self.tokens_per_char, self.calls = model, fn, tokens_per_char, 0
+
+    def call(self, prompt):
+        self.calls += 1
+        text = self.fn(prompt)
+        if isinstance(text, Reply):
+            return text
+        if self.tokens_per_char is None:
+            return Reply(text, None, None, None)
+        return Reply(text, round(len(prompt) * self.tokens_per_char), round(len(text) * self.tokens_per_char), None)
+
+
+def _first_reply(replies):
+    return lambda prompt: next((text for part, text in replies.items() if part in prompt), "")
+
+
+def make_runner(rid, entry):
+    def bad(why):
+        return GateError(f"runner {rid!r}: {why}")
+    if not isinstance(entry, dict):
+        raise bad("its entry is not an object")
+    kind, model = entry.get("kind"), entry.get("model")
+    if kind not in ("openai", "cmd", "fake"):
+        raise bad(f"its kind is {kind!r}; the kinds are openai, cmd and fake")
+    if not isinstance(model, str) or not model:
+        raise bad("it names no model")
+    if kind == "fake":
+        if not isinstance(entry.get("replies"), dict):
+            raise bad("a fake runner needs a replies object")
+        return FakeRunner(model, _first_reply(entry["replies"]), entry.get("tokens_per_char"))
+    if entry.get("metered") is not False:
+        raise bad("it must say \"metered\": false; this program makes no metered API call")
+    timeout = entry.get("timeout", DEFAULT_TIMEOUT)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise bad("its timeout is not a number of seconds above zero")
+    if kind == "cmd":
+        argv, parse = entry.get("argv"), entry.get("parse", "text")
+        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
+            raise bad("its argv is not a list of strings")
+        if parse not in PARSES:
+            raise bad(f"its parse is {parse!r}; the parses are {', '.join(PARSES)}")
+        return CmdRunner(model, argv, parse, timeout)
+    import urllib.parse
+    url = entry.get("base_url")
+    parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
+        raise bad("its base_url is not an http or https URL")
+    host = parts.hostname.lower()
+    if any(host == m or host.endswith("." + m) for m in METERED_HOSTS):
+        raise bad(f"its base_url is the metered host {host}; this program makes no metered API call")
+    key_env = entry.get("key_env")
+    if key_env is not None and (not isinstance(key_env, str) or not key_env):
+        raise bad("its key_env is not a variable's name")
+    return OpenAIRunner(model, url, key_env, timeout)
+
+
+def make_runners(entries):
+    if not isinstance(entries, dict):
+        raise GateError("the runners file is not an object of runner entries")
+    return {rid: make_runner(rid, entry) for rid, entry in entries.items()}
+
+
+def load_runners(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            entries = json.load(f)
+    except OSError as e:
+        raise GateError(f"the runners file {path} could not be read: {e.strerror}") from None
+    except ValueError:
+        raise GateError(f"the runners file {path} is not JSON") from None
+    return make_runners(entries)
+
+
+class CallCache:
+    """Finished calls, in an append-only file of JSON lines, so that a run started again repeats none of them.
+    A call is its runner's id, its model and its prompt. A reply with an error is never kept."""
+
+    def __init__(self, path):
+        self.path, self.replies = path, {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                        self.replies[row["key"]] = Reply(row["text"], row["input_tokens"], row["output_tokens"], None)
+                    except (ValueError, KeyError, TypeError):
+                        continue  # a line cut short by an interrupted run
+        except FileNotFoundError:
+            pass
+
+    @staticmethod
+    def key(runner_id, runner, prompt):
+        return hashlib.sha256("\0".join((runner_id, runner.model, prompt)).encode()).hexdigest()
+
+    def get(self, runner_id, runner, prompt):
+        return self.replies.get(self.key(runner_id, runner, prompt))
+
+    def put(self, runner_id, runner, prompt, reply):
+        key = self.key(runner_id, runner, prompt)
+        self.replies[key] = reply
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"key": key, "runner": runner_id, "model": runner.model, "text": reply.text,
+                                "input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens}, ensure_ascii=False) + "\n")
+
+
+def cached_call(cache, runner_id, runner, prompt):
+    """The runner's reply to the prompt: from the cache when the call was already made, else made now and kept."""
+    reply = cache.get(runner_id, runner, prompt)
+    if reply is None:
+        reply = runner.call(prompt)
+        if reply.error is None:
+            cache.put(runner_id, runner, prompt, reply)
+    return reply
+
+
 # ---- commands ----
 
 def build_parser():
@@ -469,6 +688,152 @@ def test_corpus():
            "corpus command: each line is the message as JSON")
         for line in lines:
             json.loads(line)
+
+
+CLAUDE_JSON_FIXTURE = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "the answer",
+                                  "usage": {"input_tokens": 3, "cache_creation_input_tokens": 40, "cache_read_input_tokens": 100, "output_tokens": 5}})
+
+
+@contextlib.contextmanager
+def environment(**values):
+    """Set these environment variables for the block, and restore the caller's after."""
+    saved = {k: os.environ.get(k) for k in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+@contextlib.contextmanager
+def chat_server(answers):
+    """A local chat-completions server for the block. ANSWERS is a list of (status, body) served in order, the last one
+    again after that; the server's .seen lists each request's (path, headers, JSON body). Yields (base_url, server)."""
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.seen.append((self.path, dict(self.headers), body))
+            status, payload = answers[min(len(self.server.seen), len(answers)) - 1]
+            data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    server.seen = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/v1", server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@section("runners")
+def test_runners():
+    import tempfile
+    good = {"kind": "cmd", "model": "m", "argv": ["cat"], "parse": "text", "metered": False}
+    ok(make_runners({"a": good})["a"].model == "m", "runners: a cmd entry with metered false is accepted, and has its model's name")
+    ok("metered" in (refused(make_runners, {"a": {k: v for k, v in good.items() if k != "metered"}}) or ""), "runners: an entry without \"metered\": false is refused")
+    ok("metered" in (refused(make_runners, {"a": dict(good, metered=True)}) or ""), "runners: an entry with metered true is refused")
+    ok("kind" in (refused(make_runners, {"a": dict(good, kind="api")}) or ""), "runners: an unknown kind is refused")
+    ok(refused(make_runners, {"a": dict(good, argv="cat")}) is not None and refused(make_runners, {"a": dict(good, parse="xml")}) is not None,
+       "runners: an argv that is not a list of strings, and an unknown parse, are refused")
+    web = {"kind": "openai", "model": "m", "metered": False}
+    for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1", "https://eu.api.anthropic.com", "https://API.OpenAI.com/v1"):
+        ok("metered" in (refused(make_runners, {"a": dict(web, base_url=url)}) or ""), f"runners: the metered host of {url} is refused")
+    ok(refused(make_runners, {"a": dict(web, base_url="ftp://127.0.0.1/v1")}) is not None, "runners: a base URL that is not http or https is refused")
+    ok(make_runners({"a": dict(web, base_url="http://127.0.0.1:8000/v1")})["a"].model == "m", "runners: a loopback base URL is accepted")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "runners.json")
+        with open(path, "w") as f:
+            json.dump({"a": good}, f)
+        ok(list(load_runners(path)) == ["a"], "runners: load_runners reads the file's entries")
+        with open(path, "w") as f:
+            f.write("{not json")
+        ok(refused(load_runners, path) is not None and refused(load_runners, os.path.join(tmp, "none.json")) is not None,
+           "runners: a file that is not JSON, and a missing file, are refused")
+
+        here = os.getcwd()
+        with environment(AGENTDECK_TITLE="x", AGENT_MAIL_NAME="y", CLAUDE_JOB_DIR="z", DIALECT_GATE_KEEP="kept"):
+            r = make_runners({"a": dict(good, argv=["sh", "-c", "cat; echo; pwd; ls -A | wc -l; env"])})["a"].call("the prompt")
+        lines = r.text.splitlines()
+        ok(r.error is None and lines[0] == "the prompt" and r.input_tokens is None and r.output_tokens is None, "cmd: the prompt arrives on stdin, and a text parse measures no tokens")
+        ok(os.path.realpath(lines[1]) != os.path.realpath(here) and lines[2].strip() == "0" and not os.path.exists(lines[1]),
+           "cmd: the command runs in a fresh empty directory, which is gone afterwards")
+        ok(not any(x.startswith(("AGENTDECK_", "AGENT_MAIL_", "CLAUDE_JOB")) for x in lines[3:]) and "DIALECT_GATE_KEEP=kept" in lines[3:],
+           "cmd: the agent-deck, agent-mail and Claude job variables are removed, and the others kept")
+        r = make_runners({"a": dict(good, argv=["sh", "-c", "echo quota exceeded; exit 3"])})["a"].call("p")
+        ok(r == Reply("", None, None, "exit 3"), f"cmd: a non-zero exit is an error and never an answer (got {r!r})")
+        r = make_runners({"a": dict(good, argv=["sleep", "5"], timeout=0.2)})["a"].call("p")
+        ok(r == Reply("", None, None, "timeout"), f"cmd: a command past its timeout is the error timeout (got {r!r})")
+        r = make_runners({"a": dict(good, argv=["no-such-command-for-dialect-gate"])})["a"].call("p")
+        ok(r.error == "not found" and r.text == "", "cmd: a missing command is the error not found")
+        r = make_runners({"a": dict(good, argv=["sh", "-c", "cat >/dev/null; printf '%s' \"$FIXTURE\""], parse="claude-json")})
+        with environment(FIXTURE=CLAUDE_JSON_FIXTURE):
+            got = r["a"].call("p")
+        ok(got == Reply("the answer", 143, 5, None), f"cmd: claude-json takes the result, and counts uncached, cache-creation and cache-read input (got {got!r})")
+        with environment(FIXTURE=json.dumps({"type": "result", "is_error": True, "result": "Credit balance is too low"})):
+            got = r["a"].call("p")
+        ok(got.error == "cli error" and got.text == "", "cmd: a claude-json result marked is_error is an error, not an answer")
+        with environment(FIXTURE="Please log in"):
+            got = r["a"].call("p")
+        ok(got.error == "bad output" and got.text == "", "cmd: claude-json output that is not the CLI's JSON is an error")
+
+        secret = "sk-test-0123456789SECRET"
+        reply = {"choices": [{"message": {"content": "hello"}}], "usage": {"prompt_tokens": 11, "completion_tokens": 2}}
+        cache_path = os.path.join(tmp, "calls.jsonl")
+        cache = CallCache(cache_path)
+        with chat_server([(200, reply)]) as (base, server), environment(DIALECT_GATE_TEST_KEY=secret):
+            keyed = make_runners({"k": dict(web, base_url=base, key_env="DIALECT_GATE_TEST_KEY")})["k"]
+            bare = make_runners({"b": dict(web, base_url=base)})["b"]
+            got = cached_call(cache, "k", keyed, "say hello")
+            path_, headers, body = server.seen[0]
+            ok(got == Reply("hello", 11, 2, None), f"openai: the content and both token counts come back (got {got!r})")
+            ok(path_ == "/v1/chat/completions" and body == {"model": "m", "messages": [{"role": "user", "content": "say hello"}], "temperature": 0},
+               "openai: the request is one user message at temperature 0")
+            ok(headers.get("Authorization") == f"Bearer {secret}", "openai: a runner with key_env sends its key")
+            bare.call("x")
+            ok("Authorization" not in server.seen[1][1], "openai: a runner without key_env sends no Authorization header")
+            again = cached_call(cache, "k", keyed, "say hello")
+            ok(again == got and len(server.seen) == 2, "cache: a second call with the same prompt is answered from the cache")
+            ok(CallCache(cache_path).get("k", keyed, "say hello") == got, "cache: a new cache object reads what the first wrote")
+            ok(CallCache(cache_path).get("k", make_runners({"k": dict(web, model="other", base_url=base)})["k"], "say hello") is None,
+               "cache: the same runner id with another model is a different call")
+        with environment(DIALECT_GATE_TEST_KEY=""):
+            got = keyed.call("x")
+        ok(got.error == "key variable unset" and secret not in repr(got), "openai: a named key variable that is unset or empty is an error")
+        with chat_server([(500, {"error": f"bad key {secret}"})]) as (base, server), environment(DIALECT_GATE_TEST_KEY=secret):
+            failing = make_runners({"k": dict(web, base_url=base, key_env="DIALECT_GATE_TEST_KEY")})["k"]
+            got = cached_call(cache, "f", failing, "boom")
+            ok(got == Reply("", None, None, "http 500"), f"openai: an HTTP error is an error that carries no body text (got {got!r})")
+            cached_call(cache, "f", failing, "boom")
+            ok(len(server.seen) == 2, "cache: a reply with an error is not cached, so the call is made again")
+        with chat_server([(200, b"not json")]) as (base, server):
+            ok(make_runners({"b": dict(web, base_url=base)})["b"].call("x").error == "bad response", "openai: a body that is not the expected JSON is the error bad response")
+        ok(make_runners({"b": dict(web, base_url="http://127.0.0.1:9/v1", timeout=2)})["b"].call("x").error == "unreachable", "openai: a server that does not answer is the error unreachable")
+        ok(secret not in open(cache_path).read(), "cache: the key's value is in no cache line")
+        with open(cache_path, "a") as f:
+            f.write('{"key": "trunc')
+        ok(CallCache(cache_path).get("k", keyed, "say hello") == Reply("hello", 11, 2, None), "cache: a truncated last line is skipped, and the complete lines load")
+
+    fake = FakeRunner("fake-model", lambda prompt: "A" if "alpha" in prompt else "", tokens_per_char=0.25)
+    ok(fake.call("alpha beta") == Reply("A", 2, 0, None) and fake.calls == 1, "fake: answers from its function, with tokens by length")
+    listed = make_runners({"f": {"kind": "fake", "model": "fm", "replies": {"alpha": "A", "beta": "B"}}})["f"]
+    ok(listed.call("x beta") == Reply("B", None, None, None) and listed.call("none") == Reply("", None, None, None), "fake: a replies table answers by the first substring found, with no tokens")
 
 
 if __name__ == "__main__":
