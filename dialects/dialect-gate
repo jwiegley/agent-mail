@@ -682,7 +682,7 @@ def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
 # ---- scores and admission ----
 
 Cell = collections.namedtuple("Cell", "sender reader dialect hash probes retention identifier_exactness action_match guess_rate plain_retention "
-                                      "tokens tokens_plain token_saving token_noise doc_tokens break_even sender_tokens flags errors verdict reasons")
+                                      "tokens tokens_plain token_saving token_noise byte_ratio doc_tokens break_even sender_tokens flags errors verdict reasons")
 ADMIT_RETENTION = 0.99   # the spec's thresholds (5.6)
 ADMIT_MIN_PROBES = 200
 CONTROL_PLAIN_MIN = 0.95  # below this the reader misreads the plain corpus, and the cell says nothing about the dialect
@@ -743,6 +743,8 @@ def score(trials, corpus, dialect):
     noise = round(2 * statistics.stdev(saved) / math.sqrt(len(saved)), 2) if len(saved) > 1 else None
     costs = [d.tokens_in - plain_by_id[i].tokens_in for i, d in doc_by_id.items() if i in plain_by_id and None not in (d.tokens_in, plain_by_id[i].tokens_in)]
     doc_tokens = round(sum(costs) / len(costs)) if costs else None
+    plain_bytes = sum(len(by_id[t.message_id].plain.encode()) for t in counted)
+    byte_ratio = round(sum(len(t.body.encode()) for t in counted) / plain_bytes, 2) if plain_bytes else None
     fewer = saving is not None and noise is not None and saving - noise > 0
     not_fewer = saving is not None and noise is not None and saving + noise <= 0
     break_even = math.ceil(doc_tokens / saving) if fewer and doc_tokens is not None and doc_tokens > 0 else None
@@ -783,7 +785,7 @@ def score(trials, corpus, dialect):
         verdict, reasons = "admitted", []
     first = trials[0]
     return Cell(first.sender, first.reader, dialect.name, dialect.hash, probes, retention, exactness, _rate((matched, compared)), guess_rate, plain_retention,
-                tokens, tokens_plain, saving, noise, doc_tokens, break_even, _total([t.sender_tokens_out for t in real]) if real else None, flags, errors, verdict, tuple(reasons))
+                tokens, tokens_plain, saving, noise, byte_ratio, doc_tokens, break_even, _total([t.sender_tokens_out for t in real]) if real else None, flags, errors, verdict, tuple(reasons))
 
 
 # ---- a run's files ----
@@ -842,14 +844,15 @@ def write_report(out_dir):
     lines = ["# Dialect gate report", "",
              f"Corpus: synthetic, seed {meta['seed']}, {meta['count']} messages, {8 * meta['count']} probes a cell. "
              f"Admission: identifier exactness 100%, retention at least {ADMIT_RETENTION:.0%} over at least {ADMIT_MIN_PROBES} probes, and fewer reader tokens than plain, clear of the noise.", "",
-             "| sender | reader | dialect | probes | retention | identifiers | action match | guess | plain | tokens | plain tokens | saving a message | noise | doc tokens | break-even | sender out | errors | verdict |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "| sender | reader | dialect | probes | retention | identifiers | action match | guess | plain | tokens | plain tokens | saving a message | noise | bytes | doc tokens | break-even | sender out | errors | verdict |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for c in cells:
         lines.append(f"| {c.sender} | {c.reader} | {c.dialect}@{c.hash} | {c.probes} | {_pct(c.retention, 2)} | {_pct(c.identifier_exactness, 2)} | {_pct(c.action_match)} | "
-                     f"{_pct(c.guess_rate)} | {_pct(c.plain_retention, 2)} | {_num(c.tokens)} | {_num(c.tokens_plain)} | {_num(c.token_saving)} | {_num(c.token_noise)} | {_num(c.doc_tokens)} | {_num(c.break_even)} | "
+                     f"{_pct(c.guess_rate)} | {_pct(c.plain_retention, 2)} | {_num(c.tokens)} | {_num(c.tokens_plain)} | {_num(c.token_saving)} | {_num(c.token_noise)} | {_num(c.byte_ratio)} | {_num(c.doc_tokens)} | {_num(c.break_even)} | "
                      f"{_num(c.sender_tokens)} | {c.errors} | {c.verdict} |")
     lines += ["", "Tokens are the reader's, input plus output, for the rewrites; plain tokens are the same for the plain text under the same prompt. "
-              "The saving is per message, and counts only when it is clear of the noise, which is twice its standard error. Doc tokens are the dialect "
+              "The saving is per message, and counts only when it is clear of the noise, which is twice its standard error. Bytes is the rewrites' size over "
+              "the plain texts', which no client's counting can blur; it is reported, and decides nothing. Doc tokens are the dialect "
               "document's own cost, paid once by a reader, and break-even is the number of messages after which the saving repays it. Guess is the "
               "retention on another message's rewrite; plain is the retention on the plain text.", "", "## Reasons and flags", ""]
     for c in cells:
@@ -1521,6 +1524,7 @@ def test_admission():
     ok(cell.token_saving == 10.0 and cell.token_noise == 0.0, f"admission: the saving is per message, with twice its standard error as the noise (got {cell.token_saving} and {cell.token_noise})")
     ok(cell.break_even == 40, f"admission: the document's 400 tokens are repaid after 40 messages that each save 10 (got {cell.break_even})")
     ok(cell.plain_retention == 1.0 and cell.guess_rate == 0.0 and cell.action_match == 1.0 and cell.errors == 0, "admission: the controls and the action match are reported")
+    ok(cell.byte_ratio == round(25 / sum(len(m.plain.encode()) for m in c25), 2), f"admission: the byte ratio is the rewrites' bytes over the plain texts', which no client's counting can blur (got {cell.byte_ratio})")
 
     cell = score(fabricate(c25, pick_probes(c25, "choice", 3)), c25, dense)
     ok(cell.verdict == "refused" and len(cell.reasons) == 1 and "retention" in cell.reasons[0], f"admission: 197 of 200 is refused, naming retention (got {cell.reasons})")

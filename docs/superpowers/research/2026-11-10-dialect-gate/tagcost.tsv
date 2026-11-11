@@ -1,0 +1,26 @@
+operator	word	qwen	glm
+{told:scout}	scout told me	4	4
+[told scout]	scout told me	2	2
+(told scout)	scout told me	2	2
+{told scout}	scout told me	2	2
+#told:scout	scout told me	3	3
+told:scout	scout told me	1	1
+{guess}	I guess	1	1
+[guess]	I guess	1	1
+(guess)	I guess	1	1
+#guess	I guess	0	0
+{ran}	I ran it	0	0
+[ran]	I ran it	0	0
+(ran)	I ran it	0	0
+#ran	I ran it	-1	-1
+{infer}	I infer it	0	0
+[infer]	I infer it	0	0
+(infer)	I infer it	0	0
+{read}	I read it	0	0
+[read]	I read it	0	0
+(read)	I read it	0	0
+#told scout	scout told me	1	1
+#told=scout	scout told me	2	2
+#told-scout	scout told me	2	2
+#read	I read it	-1	-1
+#infer	I infer it	-1	-1

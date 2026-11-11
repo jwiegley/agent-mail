@@ -71,6 +71,7 @@ A run directory holds one corpus (`--seed`, `--count`; 30 messages is 240 probes
 | plain | Retention on the plain text |
 | tokens, plain tokens | The reader's input and output tokens for the rewrites, and for the plain text under the same prompt. Messages the sender did not rewrite are left out of both |
 | saving a message, noise | The mean saving per message, and twice its standard error. A client's own overhead differs from call to call (by hundreds of tokens for Codex), so a saving counts only when it is clear of the noise |
+| bytes | The rewrites' size over the plain texts'. Exact for every client; reported, and decides nothing, since a byte is not a token |
 | doc tokens, break-even | The document's own cost, which a reader pays once, and the number of messages after which the saving repays it |
 | sender out | The sender's output tokens for the rewrites |
 

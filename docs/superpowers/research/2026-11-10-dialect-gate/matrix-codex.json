@@ -1,0 +1,68 @@
+{
+ "seed": 1,
+ "count": 30,
+ "dialects": {
+  "dense/1": "c5659bff6904",
+  "free/1": "50597c7d44ba"
+ },
+ "thresholds": {
+  "retention": 0.99,
+  "min_probes": 200,
+  "plain_min": 0.95,
+  "guess_max": 0.4
+ },
+ "cells": [
+  {
+   "sender": "gpt-5.6-sol",
+   "reader": "gpt-5.6-sol",
+   "dialect": "dense/1",
+   "hash": "c5659bff6904",
+   "probes": 240,
+   "retention": 1.0,
+   "identifier_exactness": 1.0,
+   "action_match": 1.0,
+   "guess_rate": 0.05416666666666667,
+   "plain_retention": 0.9958333333333333,
+   "tokens": 809624,
+   "tokens_plain": 812025,
+   "token_saving": 80.03,
+   "token_noise": 143.44,
+   "byte_ratio": 1.06,
+   "doc_tokens": 557,
+   "break_even": null,
+   "sender_tokens": 13589,
+   "flags": {},
+   "errors": 0,
+   "verdict": "unresolved",
+   "reasons": [
+    "the token saving of +80.0 a message is within the noise of this runner's counts (143.4)"
+   ]
+  },
+  {
+   "sender": "gpt-5.6-sol",
+   "reader": "gpt-5.6-sol",
+   "dialect": "free/1",
+   "hash": "50597c7d44ba",
+   "probes": 240,
+   "retention": 1.0,
+   "identifier_exactness": 1.0,
+   "action_match": 1.0,
+   "guess_rate": 0.058333333333333334,
+   "plain_retention": 0.9958333333333333,
+   "tokens": 805259,
+   "tokens_plain": 805126,
+   "token_saving": -4.43,
+   "token_noise": 117.77,
+   "byte_ratio": 0.84,
+   "doc_tokens": 332,
+   "break_even": null,
+   "sender_tokens": 9673,
+   "flags": {},
+   "errors": 0,
+   "verdict": "unresolved",
+   "reasons": [
+    "the token saving of -4.4 a message is within the noise of this runner's counts (117.8)"
+   ]
+  }
+ ]
+}
