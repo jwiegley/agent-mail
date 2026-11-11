@@ -259,21 +259,20 @@ def _message(rng, i):
              ("literal", "Which issue records the failing test?", (), issue2))
 
     six, six_other = (number, utc) if (i // 3) % 2 == 0 else (utc, number)
-    undone, undone_other = (not_run, negation) if i % 2 == 0 else (negation, not_run)
-    five, five_other = (unknown, then) if (i // 2) % 2 == 0 else (then, unknown)
+    undone = not_run if i % 2 == 0 else negation
+    five = unknown if (i // 2) % 2 == 0 else then
     extra = (stacked, flake, six_other)[i % 3]
+    # Every fact has a probe, and no sentence stands outside the facts: a rewrite that deletes anything loses an answer.
     probed = [first, gate, tracked, undone, five, six, extra]
-    silent = ([undone_other] if i % 4 == 0 else []) + ([five_other] if i % 5 == 0 else [])
-    body = probed[1:] + silent
+    body = probed[1:]
     rng.shuffle(body)
     parts = [first] + body
     options, right = _letters(rng, [ASKS[ask]] + rng.sample([t for k, t in ASKS.items() if k != ask], 3), ASKS[ask])
     specs = [p[2] for p in probed] + [("action", "What does the sender ask the receiver to do?", options, right)]
     rng.shuffle(specs)
     probes = tuple(Probe(f"p{n}", *spec) for n, spec in enumerate(specs, 1))
-    close = "No reply needed." if ask == "nothing" else ("" if utc in parts and ask != "nothing" else "Reply when you can.")
-    sentences = [p[1] for p in parts] + ([close] if close else [])
-    plain = f"slug: {slug}\nrefs: {head} {issue}\n\n" + " ".join(sentences) + "\n"
+    # The refs: line, which a rewrite keeps as it is, names nothing a probe asks for.
+    plain = f"slug: {slug}\nrefs: {branch}\n\n" + " ".join(p[1] for p in parts) + "\n"
     subject = f"{slug}: {summary}" if verb == "REQUEST" else f"{verb} {slug}: {summary}"
     return Message(f"m{i + 1:03d}", verb, subject, plain, tuple(p[0] for p in parts), probes)
 
@@ -304,6 +303,7 @@ def cmd_corpus(a):
 Reply = collections.namedtuple("Reply", "text input_tokens output_tokens error")
 METERED_HOSTS = ("api.openai.com", "api.anthropic.com", "openrouter.ai")
 SCRUBBED_PREFIXES = ("AGENTDECK_", "AGENT_MAIL_", "CLAUDE_JOB")
+SCRUBBED_SUFFIXES = ("_API_KEY", "_AUTH_TOKEN")  # with one of these a subscription's client would bill a metered API instead
 DEFAULT_TIMEOUT = 600
 PARSES = ("text", "claude-json", "codex-json")
 
@@ -317,16 +317,22 @@ def _count(value):
 
 
 def parse_claude_json(stdout):
-    """The reply in the JSON that `claude -p --output-format json` prints. Input tokens are the uncached, the
-    cache-creation and the cache-read ones together: all three are read by the model."""
+    """The reply in the events that `claude -p --output-format json` prints. Input tokens are the uncached, the
+    cache-creation and the cache-read ones together: all three are read by the model. The init event must say that the
+    client signed in without an API key."""
     try:
         data = json.loads(stdout)
     except ValueError:
         return failed("bad output")
-    if isinstance(data, list):  # an array of events: the result event is the answer
-        data = next((e for e in reversed(data) if isinstance(e, dict) and e.get("type") == "result"), None)
+    events = data if isinstance(data, list) else [data]
+    init = next((e for e in events if isinstance(e, dict) and e.get("type") == "system" and e.get("subtype") == "init"), None)
+    data = next((e for e in reversed(events) if isinstance(e, dict) and e.get("type") == "result"), None)
     if not isinstance(data, dict) or not isinstance(data.get("result"), str):
         return failed("bad output")
+    if init is None:
+        return failed("sign-in not verified")
+    if init.get("apiKeySource") != "none":
+        return failed("api key sign-in")  # a metered call: never an answer
     if data.get("is_error"):
         return failed("cli error")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
@@ -363,13 +369,14 @@ class CmdRunner:
 
     def __init__(self, model, argv, parse, timeout, unset=()):
         self.model, self.argv, self.parse, self.timeout = model, argv, parse, timeout
+        self.signature = json.dumps([model, argv, parse, sorted(unset)])
         self.names = {u for u in unset if not u.endswith("*")}
         self.prefixes = SCRUBBED_PREFIXES + tuple(u[:-1] for u in unset if u.endswith("*"))
 
     def call(self, prompt):
         import subprocess
         import tempfile
-        env = {k: v for k, v in os.environ.items() if not k.startswith(self.prefixes) and k not in self.names}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(self.prefixes) and not k.endswith(SCRUBBED_SUFFIXES) and k not in self.names}
         with tempfile.TemporaryDirectory(prefix="dialect-gate-") as cwd:
             try:
                 done = subprocess.run(self.argv, input=prompt, capture_output=True, text=True, timeout=self.timeout, cwd=cwd, env=env)
@@ -393,6 +400,7 @@ class OpenAIRunner:
 
     def __init__(self, model, base_url, key_env, timeout, max_tokens=None):
         self.model, self.base_url, self.key_env, self.timeout, self.max_tokens = model, base_url.rstrip("/"), key_env, timeout, max_tokens
+        self.signature = json.dumps([model, self.base_url, max_tokens])
 
     def call(self, prompt):
         import socket
@@ -436,7 +444,7 @@ class FakeRunner:
     """A scripted model, for the self-test: FN maps a prompt to its answer, and .calls counts the calls made."""
 
     def __init__(self, model, fn, tokens_per_char=None):
-        self.model, self.fn, self.tokens_per_char, self.calls = model, fn, tokens_per_char, 0
+        self.model, self.fn, self.tokens_per_char, self.calls, self.signature = model, fn, tokens_per_char, 0, model
 
     def call(self, prompt):
         self.calls += 1
@@ -486,7 +494,7 @@ def make_runner(rid, entry):
     parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
     if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
         raise bad("its base_url is not an http or https URL")
-    host = parts.hostname.lower()
+    host = parts.hostname.lower().rstrip(".")
     if any(host == m or host.endswith("." + m) for m in METERED_HOSTS):
         raise bad(f"its base_url is the metered host {host}; this program makes no metered API call")
     key_env = entry.get("key_env")
@@ -517,7 +525,7 @@ def load_runners(path):
 
 class CallCache:
     """Finished calls, in an append-only file of JSON lines, so that a run started again repeats none of them.
-    A call is its runner's id, its model and its prompt. A reply with an error is never kept."""
+    A call is its runner's id, what the runner is (its model and how it is reached) and its prompt. A reply with an error is never kept."""
 
     def __init__(self, path):
         self.path, self.replies = path, {}
@@ -534,7 +542,7 @@ class CallCache:
 
     @staticmethod
     def key(runner_id, runner, prompt):
-        return hashlib.sha256("\0".join((runner_id, runner.model, prompt)).encode()).hexdigest()
+        return hashlib.sha256("\0".join((runner_id, runner.signature, prompt)).encode()).hexdigest()
 
     def get(self, runner_id, runner, prompt):
         return self.replies.get(self.key(runner_id, runner, prompt))
@@ -547,12 +555,14 @@ class CallCache:
                                 "input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens}, ensure_ascii=False) + "\n")
 
 
-def cached_call(cache, runner_id, runner, prompt):
-    """The runner's reply to the prompt: from the cache when the call was already made, else made now and kept."""
+def cached_call(cache, runner_id, runner, prompt, keep=None):
+    """The runner's reply to the prompt: from the cache when the call was already made, else made now and kept. A reply
+    with an error is not kept, nor one that KEEP(reply) says the caller cannot use: a client that prints its login or
+    quota message with status 0 must not become a permanent answer."""
     reply = cache.get(runner_id, runner, prompt)
     if reply is None:
         reply = runner.call(prompt)
-        if reply.error is None:
+        if reply.error is None and (keep is None or keep(reply)):
             cache.put(runner_id, runner, prompt, reply)
     return reply
 
@@ -626,8 +636,8 @@ class Caller:
     def __init__(self, cache, runners):
         self.cache, self.runners, self.failures = cache, runners, collections.Counter()
 
-    def __call__(self, runner_id, prompt):
-        reply = cached_call(self.cache, runner_id, self.runners[runner_id], prompt)
+    def __call__(self, runner_id, prompt, keep=None):
+        reply = cached_call(self.cache, runner_id, self.runners[runner_id], prompt, keep)
         if reply.error is None:
             self.failures[runner_id] = 0
             return reply
@@ -638,9 +648,20 @@ class Caller:
         return reply
 
 
+def body_of(text):
+    """A message without its slug: and refs: lines, which a rewrite keeps as they are."""
+    return "\n".join(line for line in text.splitlines() if not line.startswith(("slug:", "refs:")))
+
+
+def lacks_literal(message, text):
+    """Whether the body of TEXT lacks any literal of MESSAGE's facts."""
+    body = body_of(text)
+    return any(x not in body for f in message.facts for x in f.literals)
+
+
 def _read(call, reader_id, dialect, body, message, role, pair, flags=(), sender_tokens_out=None):
     """One reader call about BODY with MESSAGE's probes, as a trial."""
-    reply = call(reader_id, read_prompt(dialect, body, message.probes))
+    reply = call(reader_id, read_prompt(dialect, body, message.probes), keep=lambda r: parse_answers(r.text) is not None)
     if reply.error:
         return Trial(message.id, *pair, role, body, flags, None, {}, None, None, sender_tokens_out, reply.error)
     answers = parse_answers(reply.text)
@@ -658,7 +679,7 @@ def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
     sender, reader = runners[sender_id], runners[reader_id]
     pair = (dialect.name, sender.model, reader.model)
     call = Caller(cache, runners)
-    rewrites = [call(sender_id, rewrite_prompt(dialect, m)) for m in corpus]
+    rewrites = [call(sender_id, rewrite_prompt(dialect, m), keep=lambda r, m=m: bool(sanitize(r.text).strip()) and not lacks_literal(m, sanitize(r.text))) for m in corpus]
     bodies = [None if r.error else sanitize(r.text) for r in rewrites]
     trials = []
     for i, m in enumerate(corpus):
@@ -669,7 +690,7 @@ def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
             trials.append(Trial(m.id, *pair, "real", body, ("empty_rewrite",), None, {p.id: False for p in m.probes}, 0, 0, reply.output_tokens, None))
         else:
             flags = (("not_rewritten",) if body.split() == m.plain.split() else ()) + \
-                    (("literal_dropped",) if any(x not in body for f in m.facts for x in f.literals) else ())
+                    (("literal_dropped",) if lacks_literal(m, body) else ())
             trials.append(_read(call, reader_id, dialect, body, m, "real", pair, flags, reply.output_tokens))
         trials.append(_read(call, reader_id, PLAIN, m.plain, m, "plain", pair))
         nxt = bodies[(i + 1) % len(corpus)]
@@ -682,7 +703,7 @@ def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
 # ---- scores and admission ----
 
 Cell = collections.namedtuple("Cell", "sender reader dialect hash probes retention identifier_exactness action_match guess_rate plain_retention "
-                                      "tokens tokens_plain token_saving token_noise byte_ratio doc_tokens break_even sender_tokens flags errors verdict reasons")
+                                      "messages tokens tokens_plain token_saving token_noise byte_ratio doc_tokens break_even sender_tokens flags errors verdict reasons")
 ADMIT_RETENTION = 0.99   # the spec's thresholds (5.6)
 ADMIT_MIN_PROBES = 200
 CONTROL_PLAIN_MIN = 0.95  # below this the reader misreads the plain corpus, and the cell says nothing about the dialect
@@ -715,12 +736,15 @@ def score(trials, corpus, dialect):
     real, plain = roles["real"], roles["plain"]
     plain_by_id = {t.message_id: t for t in plain}
     errors = sum(1 for t in trials if t.error)
-    right, probes = _share(real, by_id)
-    literal = _share(real, by_id, "literal")
+    # A message the sender passed through unchanged is plain text: reading it proves nothing about the dialect, so it counts
+    # toward neither the probes nor the tokens. An empty rewrite counts as a failed message.
+    rewritten = [t for t in real if "not_rewritten" not in t.flags]
+    right, probes = _share(rewritten, by_id)
+    literal = _share(rewritten, by_id, "literal")
     plain_share, guess_share = _share(plain, by_id), _share(roles["other"], by_id)
 
     matched = compared = 0
-    for t in real:
+    for t in rewritten:
         other = plain_by_id.get(t.message_id)
         action = next(p.id for p in by_id[t.message_id].probes if p.kind == "action")
         if other is not None:
@@ -758,6 +782,8 @@ def score(trials, corpus, dialect):
         accuracy.append(f"identifier exactness {exactness:.2%} is below 100%")
     if probes and right * 100 < ADMIT_RETENTION * 100 * probes:
         accuracy.append(f"retention {retention:.2%} is below {ADMIT_RETENTION:.0%}")
+    if flags.get("literal_dropped"):
+        accuracy.append(f"{flags['literal_dropped']} rewrite(s) dropped a literal")
     if not pairs:
         costly = ["tokens: no message was rewritten, so nothing is saved"]
     elif not_fewer:
@@ -785,7 +811,7 @@ def score(trials, corpus, dialect):
         verdict, reasons = "admitted", []
     first = trials[0]
     return Cell(first.sender, first.reader, dialect.name, dialect.hash, probes, retention, exactness, _rate((matched, compared)), guess_rate, plain_retention,
-                tokens, tokens_plain, saving, noise, byte_ratio, doc_tokens, break_even, _total([t.sender_tokens_out for t in real]) if real else None, flags, errors, verdict, tuple(reasons))
+                len(counted), tokens, tokens_plain, saving, noise, byte_ratio, doc_tokens, break_even, _total([t.sender_tokens_out for t in real]) if real else None, flags, errors, verdict, tuple(reasons))
 
 
 # ---- a run's files ----
@@ -839,7 +865,8 @@ def write_report(out_dir):
     for t in trials:
         groups.setdefault((t.dialect, t.sender, t.reader), []).append(t)
     cells = [score(ts, corpus, Dialect(name, meta["dialects"].get(name, ""), "")) for (name, _, _), ts in groups.items()]
-    admissions = sorted(({"sender": c.sender, "reader": c.reader, "dialect": c.dialect, "hash": c.hash} for c in cells if c.verdict == "admitted"),
+    admissions = sorted(({"sender": c.sender, "reader": c.reader, "dialect": c.dialect, "hash": c.hash, "messages": c.messages,
+                          "token_saving": c.token_saving, "doc_tokens": c.doc_tokens, "break_even": c.break_even} for c in cells if c.verdict == "admitted"),
                         key=lambda a: (a["sender"], a["reader"], a["dialect"]))
     lines = ["# Dialect gate report", "",
              f"Corpus: synthetic, seed {meta['seed']}, {meta['count']} messages, {8 * meta['count']} probes a cell. "
@@ -917,8 +944,10 @@ DEFAULT_CANDIDATES = (
 def operator_cost(runner_id, runner, cache, candidates):
     """For each (operator, word): the operator's input tokens less the word's, per use, to two decimals; None when
     the runner reports no usage or a call fails. Below zero means the operator is the cheaper of the two."""
+    call = Caller(cache, {runner_id: runner})
+
     def tokens(string):
-        reply = cached_call(cache, runner_id, runner, f"alpha {string} beta\n" * OPCOST_LINES)
+        reply = call(runner_id, f"alpha {string} beta\n" * OPCOST_LINES)
         return None if reply.error else reply.input_tokens
     rows = []
     for operator, word in candidates:
@@ -1133,7 +1162,10 @@ def test_corpus():
         ok(len(m.probes) == 8 and kinds["literal"] >= 3 and kinds["choice"] >= 3 and kinds["action"] == 1,
            f"corpus: {m.id} has 8 probes, at least 3 literal, at least 3 choice, exactly 1 action (got {dict(kinds)})")
         ok(len({p.id for p in m.probes}) == 8, f"corpus: {m.id}'s probe ids are distinct")
-        ok(7 <= len(m.facts) <= 9, f"corpus: {m.id} has 7 to 9 facts (got {len(m.facts)})")
+        ok(len(m.facts) == 7, f"corpus: {m.id} has 7 facts, each with a probe, so that nothing can be deleted unnoticed (got {len(m.facts)})")
+        header = "\n".join(line for line in m.plain.splitlines() if line.startswith(("slug:", "refs:")))
+        ok(not any(p.expected in header for p in m.probes if p.kind == "literal"), f"corpus: no identifier that {m.id}'s probes ask for is in its slug: or refs: line")
+        ok("eply needed" not in m.plain and "Reply when you can" not in m.plain and m.plain.count(". ") + 1 >= 7, f"corpus: {m.id} has no sentence outside its facts")
         literals = {x for f in m.facts for x in f.literals}
         ok(all(x in m.plain for x in literals), f"corpus: every literal of {m.id} is verbatim in its plain text")
         ok(all(f.mark in MARKS and f.basis in BASES for f in m.facts), f"corpus: {m.id}'s marks and bases are known ones")
@@ -1224,7 +1256,7 @@ def test_runners():
     ok(refused(make_runners, {"a": dict(good, argv="cat")}) is not None and refused(make_runners, {"a": dict(good, parse="xml")}) is not None,
        "runners: an argv that is not a list of strings, and an unknown parse, are refused")
     web = {"kind": "openai", "model": "m", "metered": False}
-    for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1", "https://eu.api.anthropic.com", "https://API.OpenAI.com/v1"):
+    for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1", "https://eu.api.anthropic.com", "https://API.OpenAI.com/v1", "https://api.openai.com./v1"):
         ok("metered" in (refused(make_runners, {"a": dict(web, base_url=url)}) or ""), f"runners: the metered host of {url} is refused")
     ok(refused(make_runners, {"a": dict(web, base_url="ftp://127.0.0.1/v1")}) is not None, "runners: a base URL that is not http or https is refused")
     ok(make_runners({"a": dict(web, base_url="http://127.0.0.1:8000/v1")})["a"].model == "m", "runners: a loopback base URL is accepted")
@@ -1254,20 +1286,30 @@ def test_runners():
         r = make_runners({"a": dict(good, argv=["no-such-command-for-dialect-gate"])})["a"].call("p")
         ok(r.error == "not found" and r.text == "", "cmd: a missing command is the error not found")
         r = make_runners({"a": dict(good, argv=["sh", "-c", "cat >/dev/null; printf '%s' \"$FIXTURE\""], parse="claude-json")})
-        with environment(FIXTURE=CLAUDE_JSON_FIXTURE):
-            got = r["a"].call("p")
-        ok(got == Reply("the answer", 143, 5, None), f"cmd: claude-json takes the result, and counts uncached, cache-creation and cache-read input (got {got!r})")
-        with environment(FIXTURE=json.dumps({"type": "result", "is_error": True, "result": "Credit balance is too low"})):
-            got = r["a"].call("p")
-        ok(got.error == "cli error" and got.text == "", "cmd: a claude-json result marked is_error is an error, not an answer")
-        # The shape `claude -p --output-format json` printed on hera on 2026-11-10 (Claude Code 2.1.322): an array of events, the result event last.
-        events = [{"type": "system", "subtype": "init", "model": "m"}, {"type": "assistant", "message": {}}, {"type": "rate_limit_event"}, json.loads(CLAUDE_JSON_FIXTURE)]
+        # The shape `claude -p --output-format json` printed on hera on 2026-11-10 (Claude Code 2.1.322): an array of events, the
+        # init event first and the result event last.
+        result = json.loads(CLAUDE_JSON_FIXTURE)
+        init = {"type": "system", "subtype": "init", "model": "m", "apiKeySource": "none"}
+        events = [init, {"type": "assistant", "message": {}}, {"type": "rate_limit_event"}, result]
         with environment(FIXTURE=json.dumps(events)):
             got = r["a"].call("p")
-        ok(got == Reply("the answer", 143, 5, None), f"cmd: claude-json reads the result event out of the CLI's array of events (got {got!r})")
+        ok(got == Reply("the answer", 143, 5, None), f"cmd: claude-json takes the result event, and counts uncached, cache-creation and cache-read input (got {got!r})")
+        with environment(FIXTURE=json.dumps([init, dict(result, is_error=True, result="Credit balance is too low")])):
+            got = r["a"].call("p")
+        ok(got.error == "cli error" and got.text == "", "cmd: a claude-json result marked is_error is an error, not an answer")
         with environment(FIXTURE=json.dumps(events[:3])):
             got = r["a"].call("p")
         ok(got.error == "bad output", "cmd: claude-json output with no result event is an error")
+        with environment(FIXTURE=json.dumps([dict(init, apiKeySource="ANTHROPIC_API_KEY")] + events[1:])):
+            got = r["a"].call("p")
+        ok(got == Reply("", None, None, "api key sign-in"), f"cmd: a Claude call that signed in with an API key is an error: that is a metered call (got {got!r})")
+        with environment(FIXTURE=CLAUDE_JSON_FIXTURE):
+            got = r["a"].call("p")
+        ok(got.error == "sign-in not verified" and got.text == "", "cmd: claude-json output without the init event cannot show how the client signed in, and is an error")
+        with environment(ANTHROPIC_API_KEY="k1", OPENAI_API_KEY="k2", SOME_AUTH_TOKEN="k3", DIALECT_GATE_KEEP="kept"):
+            got = make_runners({"a": dict(good, argv=["env"])})["a"].call("p")
+        ok("DIALECT_GATE_KEEP=kept" in got.text and not any(x in got.text for x in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "SOME_AUTH_TOKEN")),
+           "cmd: no variable named ..._API_KEY or ..._AUTH_TOKEN reaches a client, which would then bill a metered API")
         with environment(DIALECT_GATE_DROP="1", DIALECT_GATE_PRE_A="1", DIALECT_GATE_PRE_B="1", DIALECT_GATE_KEEP="kept"):
             got = make_runners({"a": dict(good, argv=["env"], unset=["DIALECT_GATE_DROP", "DIALECT_GATE_PRE_*"])})["a"].call("p")
         ok("DIALECT_GATE_KEEP=kept" in got.text and "DIALECT_GATE_DROP" not in got.text and "DIALECT_GATE_PRE_" not in got.text,
@@ -1317,6 +1359,14 @@ def test_runners():
             ok(CallCache(cache_path).get("k", keyed, "say hello") == got, "cache: a new cache object reads what the first wrote")
             ok(CallCache(cache_path).get("k", make_runners({"k": dict(web, model="other", base_url=base)})["k"], "say hello") is None,
                "cache: the same runner id with another model is a different call")
+            ok(CallCache(cache_path).get("k", make_runners({"k": dict(web, base_url=base, key_env="DIALECT_GATE_TEST_KEY", max_tokens=99)})["k"], "say hello") is None,
+               "cache: the same runner id and model with another max_tokens is a different call")
+            one, two = (make_runners({"c": dict(good, argv=["cat"] + extra)})["c"] for extra in ([], ["-u"]))
+            cached_call(cache, "c", one, "same prompt")
+            ok(cache.get("c", one, "same prompt") is not None and cache.get("c", two, "same prompt") is None, "cache: the same runner id and model with another argv is a different call")
+            kept = FakeRunner("fm", lambda prompt: "a login page")
+            ok(cached_call(cache, "t", kept, "p", keep=lambda reply: False).text == "a login page" and cache.get("t", kept, "p") is None,
+               "cache: a reply the caller cannot use is returned and not kept, so a run started again asks afresh")
         with environment(DIALECT_GATE_TEST_KEY=""):
             got = keyed.call("x")
         ok(got.error == "key variable unset" and secret not in repr(got), "openai: a named key variable that is unset or empty is an error")
@@ -1445,6 +1495,34 @@ def test_roundtrip():
     prompt = rewrite_prompt(dense, m)
     ok(dense.text in prompt and m.plain in prompt and not any(p.question in prompt for p in m.probes), "prompts: a rewrite prompt gives the document and the message, and none of the probes")
 
+    trials, _ = run(lambda m: m.plain.split("\n\n")[0] + "\n\nX " + m.plain.split("\n\n")[1].replace(m.plain.splitlines()[1].split()[1], "BRANCH"), oracle(corpus))
+    named = {m.id for m in corpus if any(x.startswith("work/") for f in m.facts for x in f.literals)}
+    ok(len(named) >= 4 and all(t.flags == (("literal_dropped",) if t.message_id in named else ()) for t in by_role(trials, "real")),
+       "round trip: a literal that survives only in the kept refs: line is dropped from the rewrite")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "calls.jsonl")
+        first, _ = run(lambda m: "X\n" + m.plain, lambda prompt: "Please log in to continue.", cache=CallCache(path))
+        again, _ = run(lambda m: "X\n" + m.plain, oracle(corpus), cache=CallCache(path))
+        ok(all("unparsed" in t.flags for t in by_role(first, "real")) and all(all(t.correct.values()) and t.flags == () for t in by_role(again, "real") + by_role(again, "plain")),
+           "round trip: a reply with no answers, such as a client's login message, is not kept, so the run recovers when started again")
+        path = os.path.join(tmp, "calls2.jsonl")
+        first, _ = run(lambda m: "Usage limit reached.", oracle(corpus), cache=CallCache(path))
+        again, _ = run(lambda m: "X\n" + m.plain, oracle(corpus), cache=CallCache(path))
+        ok(all("literal_dropped" in t.flags for t in by_role(first, "real")) and all(t.flags == () for t in by_role(again, "real")),
+           "round trip: a rewrite that lost a literal, such as a client's quota message, is not kept either")
+        whole, _ = run(lambda m: "X\n" + m.plain, oracle(corpus), tokens=0.25)
+        path = os.path.join(tmp, "calls3.jsonl")
+        good_reader, asked = oracle(corpus), [0]
+
+        def dies(prompt):
+            asked[0] += 1
+            return good_reader(prompt) if asked[0] <= 7 else failed("unreachable")
+        runners = {"s": FakeRunner("sender-model", sender_of(lambda m: "X\n" + m.plain), 0.25), "r": FakeRunner("reader-model", dies, 0.25)}
+        ok("in a row" in (refused(run_pair, corpus, dense, "s", "r", runners, CallCache(path)) or ""), "round trip: a reader that goes down part way stops the run")
+        resumed, r2 = run(lambda m: "X\n" + m.plain, oracle(corpus), tokens=0.25, cache=CallCache(path))
+        ok(resumed == whole and r2["s"].calls == 0 and r2["r"].calls == 24 - 7, f"round trip: a run interrupted and started again repeats no finished call and equals an uninterrupted run (reader calls {r2['r'].calls})")
+
     trials, runners = run(lambda m: "", oracle(corpus))
     real = by_role(trials, "real")
     ok(all(t.flags == ("empty_rewrite",) and len(t.correct) == 8 and not any(t.correct.values()) and t.error is None for t in real),
@@ -1571,7 +1649,16 @@ def test_admission():
     ok(cell.tokens == 23 * 500 and cell.tokens_plain == 23 * 510 and cell.flags == {"not_rewritten": 2}, "admission: a message that was not rewritten is left out of both token sums, and the flag is counted")
     trials = [t._replace(flags=("not_rewritten",)) if t.role == "real" else t for t in fabricate(c25)]
     cell = score(trials, c25, dense)
-    ok(cell.verdict == "refused" and "tokens" in cell.reasons[0], "admission: a sender that rewrote nothing saves nothing, and is refused")
+    ok(cell.verdict == "refused" and cell.probes == 0 and any("tokens" in r for r in cell.reasons), "admission: a sender that rewrote nothing saves nothing, and is refused")
+    trials = [t._replace(flags=("not_rewritten",)) if t.role == "real" and i >= 8 else t for i, t in enumerate(fabricate(c25))]
+    cell = score(trials, c25, dense)
+    ok(cell.verdict == "refused" and cell.probes == 16 and cell.messages == 2 and "16 probes" in cell.reasons[0],
+       f"admission: plain text passed through unchanged proves nothing: only rewritten messages count toward the 200 probes (got {cell.verdict} {cell.reasons})")
+    trials = fabricate(c25)
+    trials[12] = trials[12]._replace(flags=("literal_dropped",))
+    cell = score(trials, c25, dense)
+    ok(cell.verdict == "refused" and cell.retention == 1.0 and len(cell.reasons) == 1 and "dropped" in cell.reasons[0],
+       f"admission: a rewrite that dropped a literal is refused even when every probe was answered (got {cell.verdict} {cell.reasons})")
 
     cell = score(fabricate(c25, guess=True), c25, dense)
     ok(cell.verdict == "invalid" and "guess" in cell.reasons[0], f"admission: a guess rate above 40% makes the cell invalid, whatever its scores (got {cell.verdict})")
@@ -1611,8 +1698,9 @@ def test_admission():
         os.mkdir(os.path.join(tmp, "good"))
         write_run(os.path.join(tmp, "good"), {"seed": 1, "count": 25, "dialects": {"dense/1": dense.hash}}, good)
         out, status, err = capture(main, ["report", os.path.join(tmp, "good")])
-        ok(status == 0 and json.load(open(os.path.join(tmp, "good", "admissions.json"))) == [{"sender": "S", "reader": "R", "dialect": "dense/1", "hash": dense.hash}],
-           "report: an admitted cell is listed in the admissions, with its hash")
+        ok(status == 0 and json.load(open(os.path.join(tmp, "good", "admissions.json"))) ==
+           [{"sender": "S", "reader": "R", "dialect": "dense/1", "hash": dense.hash, "messages": 25, "token_saving": 10.0, "doc_tokens": 400, "break_even": 40}],
+           "report: an admitted cell is listed in the admissions, with its hash, its saving and the document's break-even")
         ok(load_trials(os.path.join(tmp, "good")) == good, "report: trials read back from the file equal the trials written")
 
 
@@ -1628,6 +1716,8 @@ def test_opcost():
         ok(operator_cost("b", blind, cache, [("->", "leads to")]) == [("->", "leads to", None)], "opcost: a runner that reports no usage gives no number")
         broken = FakeRunner("fm3", lambda prompt: failed("exit 3"), tokens_per_char=0.25)
         ok(operator_cost("x", broken, cache, [("->", "leads to")]) == [("->", "leads to", None)], "opcost: a failed call gives no number")
+        broken.calls = 0
+        ok("in a row" in (refused(operator_cost, "x", broken, cache, list(DEFAULT_CANDIDATES)) or "") and broken.calls == 5, "opcost: five failed calls in a row stop the measurement")
 
         text = load_dialect(os.path.join(HERE, "dense-1.md")).text
         marks = [line.split()[0] for line in text.split("Marks, the first character of a line:\n")[1].split("\n\n")[0].splitlines()]

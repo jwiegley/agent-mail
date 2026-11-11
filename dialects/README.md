@@ -10,7 +10,7 @@ A dialect is named by the first 12 hex digits of its document's SHA-256: `dialec
 
 ## What the gate measures
 
-The corpus is synthetic. Each message is built from facts, so the right answer to every question about it is known and no model judges another. A message has eight probes: identifiers to copy exactly, closed choices (was the gate run; how does the sender know), and what the sender asks of the receiver. Some atoms are there because prose loses them: two hashes one character apart, a negated instruction, a number with its unit, a UTC time, a gate that was not run, a claim the sender only inferred.
+The corpus is synthetic. Each message is built from facts, so the right answer to every question about it is known and no model judges another. A message has eight probes: identifiers to copy exactly, closed choices (was the gate run; how does the sender know), and what the sender asks of the receiver. Every fact of a message has a probe and no sentence stands outside the facts, so a rewrite cannot delete anything unnoticed; and the `refs:` line, which a rewrite keeps, names nothing a probe asks for. Some atoms are there because prose loses them: two hashes one character apart, a negated instruction, a number with its unit, a UTC time, a gate that was not run, a claim the sender only inferred.
 
 For an ordered pair, sender model and reader model, and one dialect:
 
@@ -35,6 +35,8 @@ Runners are in `~/.config/dialect-gate/runners.json`, one entry per model:
 - `cmd` is a command that takes the prompt on standard input and prints the answer: a subscription's own client. It runs in an empty directory, without the agent-deck, agent-mail and Claude job variables, and without the variables its `unset` list names (a trailing `*` takes every variable with that prefix). A client started from inside a session must not inherit that session's identity. `parse` is `text` (no token counts), `claude-json` (the events of `claude -p --output-format json`) or `codex-json` (the lines of `codex exec --json`).
 - `timeout` is in seconds (600 by default). An `openai` entry may set `max_tokens`.
 - Every entry must say `"metered": false`, and a base URL at `api.openai.com`, `api.anthropic.com` or `openrouter.ai` is refused. The gate makes no metered API call.
+- A command never receives a variable named `..._API_KEY` or `..._AUTH_TOKEN`: with one, a subscription's client would bill a metered API instead. A `claude-json` reply counts only when the client's init event says `apiKeySource: none`. Codex prints no such field, so check `codex login status` says "Logged in using ChatGPT" before a run.
+- A reply the gate cannot use is returned but not kept in the cache: a read with no answers, or a rewrite that is empty or lost a literal. A client that prints a login or quota message with status 0 is then asked again by the next run.
 
 The entries used on hera for the pilot, observed with Claude Code 2.1.322 and codex-cli 0.167.0 on 2026-11-10:
 
@@ -77,14 +79,14 @@ A run directory holds one corpus (`--seed`, `--count`; 30 messages is 240 probes
 
 Verdicts:
 
-- `admitted`: identifiers 100%, retention at least 99% over at least 200 probes, and fewer tokens than plain, clear of the noise.
+- `admitted`: identifiers 100%, retention at least 99% over at least 200 probes, no rewrite that dropped a literal, and fewer tokens than plain, clear of the noise. Only messages the sender actually rewrote count toward the probes: plain text passed through unchanged proves nothing.
 - `unresolved`: the accuracy passed, but the token saving is within the noise of the runner's counts. Never an admission.
 - `refused`: one of those failed; the reasons say which.
 - `unmeasured`: the accuracy passed, but a runner reported no token usage. Never an admission.
 - `incomplete`: a call failed. Run the pair again; finished calls are reused.
 - `invalid`: a control failed, so the cell says nothing about the dialect. Either the reader misread the plain text (below 95%) or guessing scored too well (above 40%).
 
-`admissions.json` lists the admitted cells as sender model, reader model, dialect and hash.
+`admissions.json` lists the admitted cells: sender model, reader model, dialect, hash, the messages counted, the token saving a message, the document's tokens and its break-even.
 
 ## Checks
 
