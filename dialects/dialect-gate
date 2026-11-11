@@ -506,6 +506,105 @@ def cached_call(cache, runner_id, runner, prompt):
     return reply
 
 
+# ---- the round trip ----
+#
+# For each message the sender rewrites the plain text into the dialect, and the reader answers the message's probes
+# three times, each in a fresh context: about the rewrite (real), about the plain text (plain), and about the next
+# message's rewrite (other), which measures what guessing scores. One more read (doc) gives the plain text under the
+# dialect's prompt, so that the document's own cost in tokens can be told from a message's.
+
+Trial = collections.namedtuple("Trial", "message_id dialect sender reader role body flags answers correct tokens_in tokens_out sender_tokens_out error")
+
+
+def rewrite_prompt(dialect, message):
+    return ("You are an AI agent writing mail to another AI agent. Below are a dialect for the body of such mail and a message in plain English. "
+            "Rewrite the message in the dialect, so that the agent that receives it can recover every fact of the message. "
+            "Keep the slug: and refs: lines as they are. Output the rewritten message only: no preface, no explanation and no code fence.\n\n"
+            f"=== dialect {dialect.name} ===\n{dialect.text}\n=== message ===\n{message.plain}=== end ===\n")
+
+
+def read_prompt(dialect, body, probes):
+    lines = []
+    for p in probes:
+        if p.options:
+            lines.append(f"{p.id}. {p.question} Options: " + "; ".join(f"{k} = {text}" for k, text in p.options) + ". Answer with one option key.")
+        else:
+            lines.append(f"{p.id}. {p.question} Answer with the exact text from the mail.")
+    about = f" It is written in the dialect {dialect.name}, which is described first." if dialect.text else ""
+    document = f"=== dialect {dialect.name} ===\n{dialect.text}\n" if dialect.text else ""
+    return (f"You are an AI agent, and the mail below reached you from another AI agent.{about} Answer the questions about it.\n\n"
+            f"{document}=== mail ===\n{body}\n=== questions ===\n" + "\n".join(lines) + "\n=== answer format ===\n"
+            "Reply with one JSON object and nothing else: {\"answers\": {\"p1\": \"...\", \"p2\": \"...\"}}, with one entry for every question. "
+            "For a question with options, the value is one option key. For any other question, the value is the exact text from the mail.\n")
+
+
+def parse_answers(text):
+    """The answers object of the first JSON object in TEXT that has one, as {probe id: text}; None when there is none."""
+    decoder = json.JSONDecoder()
+    for start in (i for i, c in enumerate(text) if c == "{"):
+        try:
+            value, _ = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("answers"), dict):
+            return {str(k): "" if v is None else v if isinstance(v, str) else json.dumps(v) for k, v in value["answers"].items()}
+    return None
+
+
+def _bare(answer):
+    """An answer without its whitespace and surrounding backticks or quotes."""
+    answer = answer.strip()
+    while len(answer) >= 2 and answer[0] == answer[-1] and answer[0] in "`\"'":
+        answer = answer[1:-1].strip()
+    return answer
+
+
+def grade(probe, answer):
+    """Whether ANSWER is right: the expected literal exactly, or the expected option key."""
+    return _bare(answer) == probe.expected
+
+
+def _read(cache, reader_id, reader, dialect, body, message, role, pair, flags=(), sender_tokens_out=None):
+    """One reader call about BODY with MESSAGE's probes, as a trial."""
+    reply = cached_call(cache, reader_id, reader, read_prompt(dialect, body, message.probes))
+    if reply.error:
+        return Trial(message.id, *pair, role, body, flags, None, {}, None, None, sender_tokens_out, reply.error)
+    answers = parse_answers(reply.text)
+    if answers is None:
+        flags = flags + ("unparsed",)
+    correct = {p.id: answers is not None and grade(p, answers.get(p.id, "")) for p in message.probes}
+    return Trial(message.id, *pair, role, body, flags, answers, correct, reply.input_tokens, reply.output_tokens, sender_tokens_out, None)
+
+
+def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
+    """Every trial of one ordered pair of models for one dialect, in corpus order."""
+    for rid in (sender_id, reader_id):
+        if rid not in runners:
+            raise GateError(f"no runner {rid!r}; the runners are {', '.join(runners)}")
+    sender, reader = runners[sender_id], runners[reader_id]
+    pair = (dialect.name, sender.model, reader.model)
+    rewrites = [cached_call(cache, sender_id, sender, rewrite_prompt(dialect, m)) for m in corpus]
+    bodies = [None if r.error else sanitize(r.text) for r in rewrites]
+    trials = []
+    for i, m in enumerate(corpus):
+        reply, body = rewrites[i], bodies[i]
+        if reply.error:
+            trials.append(Trial(m.id, *pair, "real", "", (), None, {}, None, None, None, f"sender: {reply.error}"))
+        elif not body.strip():
+            trials.append(Trial(m.id, *pair, "real", body, ("empty_rewrite",), None, {p.id: False for p in m.probes}, 0, 0, reply.output_tokens, None))
+        else:
+            flags = (("not_rewritten",) if body.split() == m.plain.split() else ()) + \
+                    (("literal_dropped",) if any(x not in body for f in m.facts for x in f.literals) else ())
+            trials.append(_read(cache, reader_id, reader, dialect, body, m, "real", pair, flags, reply.output_tokens))
+        trials.append(_read(cache, reader_id, reader, PLAIN, m.plain, m, "plain", pair))
+        nxt = bodies[(i + 1) % len(corpus)]
+        if len(corpus) > 1 and nxt is not None and nxt.strip():
+            trials.append(_read(cache, reader_id, reader, dialect, nxt, m, "other", pair))
+    if corpus:
+        trials.append(_read(cache, reader_id, reader, dialect, corpus[0].plain, corpus[0], "doc", pair))
+    return trials
+
+
 # ---- commands ----
 
 def build_parser():
@@ -834,6 +933,135 @@ def test_runners():
     ok(fake.call("alpha beta") == Reply("A", 2, 0, None) and fake.calls == 1, "fake: answers from its function, with tokens by length")
     listed = make_runners({"f": {"kind": "fake", "model": "fm", "replies": {"alpha": "A", "beta": "B"}}})["f"]
     ok(listed.call("x beta") == Reply("B", None, None, None) and listed.call("none") == Reply("", None, None, None), "fake: a replies table answers by the first substring found, with no tokens")
+
+
+def oracle(corpus, spoil=None, seen=None):
+    """A scripted reader that answers a message's probes rightly when the mail it is shown holds that message's plain text,
+    and "?" otherwise. SPOIL(probe, answer) may change an answer; SEEN collects the prompts."""
+    def answer(prompt):
+        if seen is not None:
+            seen.append(prompt)
+        mail = prompt.split("=== mail ===")[1].split("=== questions ===")[0]
+        asked = prompt.split("=== questions ===")[1]
+        m = next((m for m in corpus if all(f"{p.id}. {p.question}" in asked for p in m.probes) and m.plain.strip() in mail), None)
+        ids = re.findall(r"^(p\d+)\. ", asked, re.MULTILINE)
+        if m is None:
+            return json.dumps({"answers": {i: "?" for i in ids}})
+        return json.dumps({"answers": {p.id: (spoil(p, p.expected) if spoil else p.expected) for p in m.probes}})
+    return answer
+
+
+def by_role(trials, role):
+    return [t for t in trials if t.role == role]
+
+
+@section("roundtrip")
+def test_roundtrip():
+    import tempfile
+    corpus = make_corpus(3, 6)
+    dense = load_dialect(os.path.join(HERE, "dense-1.md"))
+    plain_of = {m.plain: m for m in corpus}
+
+    def sender_of(change):
+        def rewrite(prompt):
+            body = prompt.split("=== message ===\n")[1].split("=== end ===")[0]
+            return change(plain_of[body])
+        return rewrite
+
+    def run(change, reader_fn, tokens=None, cache=None):
+        runners = {"s": FakeRunner("sender-model", sender_of(change), tokens), "r": FakeRunner("reader-model", reader_fn, tokens)}
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_pair(corpus, dense, "s", "r", runners, cache or CallCache(os.path.join(tmp, "calls.jsonl"))), runners
+
+    literal = Probe("p1", "literal", "Which commit?", (), "1a2b3c4d")
+    choice = Probe("p2", "choice", "Was it run?", (("not_run", "It was not run"), ("passed", "It passed")), "not_run")
+    ok(grade(literal, "1a2b3c4d") and grade(literal, " `1a2b3c4d` ") and grade(literal, '"1a2b3c4d"') and grade(literal, "'1a2b3c4d'\n"),
+       "grade: a literal answer may carry whitespace and surrounding backticks or quotes")
+    ok(not grade(literal, "1A2B3C4D") and not grade(literal, "1a2b3c4") and not grade(literal, "1a2b3c4d5") and not grade(literal, "commit 1a2b3c4d") and not grade(literal, ""),
+       "grade: a literal answer is exact: no case folding, no prefix, no surrounding words")
+    ok(grade(choice, "not_run") and grade(choice, " `not_run` ") and not grade(choice, "It was not run") and not grade(choice, "passed") and not grade(choice, "NOT_RUN"),
+       "grade: a choice answer is the expected option key")
+
+    ok(parse_answers('{"answers": {"p1": "x", "p2": "y"}}') == {"p1": "x", "p2": "y"}, "parse: a bare JSON object")
+    ok(parse_answers('Here you go:\n```json\n{"answers": {"p1": "x"}}\n```\nDone.') == {"p1": "x"}, "parse: a fenced object inside prose still parses")
+    ok(parse_answers('I read {this} and {"note": 1} first. {"answers": {"p1": "a {b} c"}} trailing }') == {"p1": "a {b} c"}, "parse: the first object that has answers is taken, braces in prose and in values notwithstanding")
+    ok(parse_answers('{"answers": {"p1": 30, "p2": null, "p3": true}}') == {"p1": "30", "p2": "", "p3": "true"}, "parse: a value that is not a string is turned into text")
+    ok(parse_answers("I cannot answer that.") is None and parse_answers('{"answers": ["x"]}') is None and parse_answers("") is None and parse_answers('{"answers": {"p1": "x"') is None,
+       "parse: a reply with no JSON object that has an answers object is unparsed")
+
+    trials, runners = run(lambda m: m.plain, oracle(corpus))
+    real, plain, other, doc = (by_role(trials, r) for r in ("real", "plain", "other", "doc"))
+    ok(len(real) == len(plain) == len(other) == 6 and len(doc) == 1 and len(trials) == 19, f"round trip: 6 messages give 6 real, 6 plain and 6 other trials and one doc trial (got {len(trials)})")
+    ok(all(len(t.correct) == 8 and all(t.correct.values()) for t in real + plain), "round trip: a reader that reads rightly scores 8 of 8 on real and on plain")
+    ok(all("not_rewritten" in t.flags for t in real), "round trip: a sender that returns the plain text is flagged not_rewritten")
+    ok(all(len(t.correct) == 8 and not any(t.correct.values()) for t in other), "round trip: the other-message control scores what a reader who cannot guess scores")
+    ok(all(t.dialect == "dense/1" and t.sender == "sender-model" and t.reader == "reader-model" for t in trials), "round trip: a trial names the dialect and the two models")
+    ok(runners["s"].calls == 6 and runners["r"].calls == 18,
+       f"round trip: 6 sender calls and 18 reader calls, since the doc read of an unchanged rewrite is the first real read again (got {runners['s'].calls} and {runners['r'].calls})")
+
+    trials, _ = run(lambda m: "REWRITTEN\n" + m.plain, oracle(corpus), tokens=0.25)
+    real = by_role(trials, "real")
+    ok(all(t.flags == () for t in real), f"round trip: a rewrite that keeps every literal and differs from the plain text has no flag (got {real[0].flags})")
+    ok(all(isinstance(t.tokens_in, int) and isinstance(t.tokens_out, int) and isinstance(t.sender_tokens_out, int) and t.sender_tokens_out > 0 for t in real),
+       "round trip: a real trial holds the reader's tokens and the sender's output tokens")
+    ok(all(t.sender_tokens_out is None for t in by_role(trials, "plain")), "round trip: a plain trial has no sender")
+
+    def one_off(p, answer):
+        return answer[:-1] + ("0" if answer[-1] != "0" else "1") if p.kind == "literal" and re.fullmatch(r"[0-9a-f]{8}", answer) else answer
+    trials, _ = run(lambda m: "X\n" + m.plain, oracle(corpus, one_off))
+    for t, m in zip(by_role(trials, "real"), corpus):
+        wrong = {p.id for p in m.probes if p.kind == "literal" and re.fullmatch(r"[0-9a-f]{8}", p.expected)}
+        ok(wrong and {i for i, good in t.correct.items() if not good} == wrong, f"round trip: {m.id}: a hash answered one character off is wrong, and only it")
+
+    trials, _ = run(lambda m: "X\n" + m.plain, lambda prompt: "I would rather not say.")
+    ok(all("unparsed" in t.flags and len(t.correct) == 8 and not any(t.correct.values()) and t.answers is None for t in by_role(trials, "real")),
+       "round trip: a reply with no JSON is flagged unparsed and scores 0 of 8")
+    trials, _ = run(lambda m: "X\n" + m.plain, lambda prompt: '{"answers": {"p1": "?"}}')
+    ok(all(len(t.correct) == 8 and "unparsed" not in t.flags for t in by_role(trials, "real")), "round trip: a probe the reader left out is wrong, not missing from the count")
+
+    seen = []
+    head = {m.id: next(p.expected for p in m.probes if p.kind == "literal" and re.fullmatch(r"[0-9a-f]{8}", p.expected)) for m in corpus}
+    trials, runners = run(lambda m: "X\n" + m.plain.replace(head[m.id], "HEAD"), oracle(corpus, seen=seen))
+    real = by_role(trials, "real")
+    ok(all(t.flags == ("literal_dropped",) for t in real), "round trip: a rewrite that lacks a fact's literal is flagged literal_dropped")
+    ok(runners["r"].calls == 19, "round trip: the reader is still asked about a rewrite that dropped a literal")
+    real_prompts = [p for p in seen if "=== dialect dense/1 ===" in p and "X\n" in p]
+    ok(real_prompts and not any(head[m.id] in p for m in corpus for p in real_prompts if f"slug: {m.plain.split()[1]}" in p.split("=== mail ===")[1]),
+       "prompts: a literal probe's expected value is in a read prompt only inside the mail")
+    ok(all("expected" not in p.lower() and dense.text in p for p in real_prompts), "prompts: a read prompt gives the dialect's document, and marks no answer as expected")
+    m = corpus[0]
+    prompt = read_prompt(PLAIN, m.plain, m.probes)
+    ok("=== dialect" not in prompt and all(f"{p.id}. {p.question}" in prompt for p in m.probes) and all(f"{k} = {text}" in prompt for p in m.probes for k, text in p.options),
+       "prompts: a plain read prompt has no dialect document, and lists every probe with every option")
+    prompt = rewrite_prompt(dense, m)
+    ok(dense.text in prompt and m.plain in prompt and not any(p.question in prompt for p in m.probes), "prompts: a rewrite prompt gives the document and the message, and none of the probes")
+
+    trials, runners = run(lambda m: "", oracle(corpus))
+    real = by_role(trials, "real")
+    ok(all(t.flags == ("empty_rewrite",) and len(t.correct) == 8 and not any(t.correct.values()) and t.error is None for t in real),
+       "round trip: an empty rewrite is flagged empty_rewrite and scores 0 of 8: failed, not skipped")
+    ok(runners["r"].calls == 7 and not by_role(trials, "other"), f"round trip: no reader is asked about an empty rewrite: 6 plain reads and the doc read (got {runners['r'].calls})")
+    trials, _ = run(lambda m: " \x1b[2J\n", oracle(corpus))
+    ok(all(t.flags == ("empty_rewrite",) for t in by_role(trials, "real")), "round trip: a rewrite that sanitize reduces to whitespace is empty")
+    trials, _ = run(lambda m: "I can't help with that.", oracle(corpus))
+    ok(all("literal_dropped" in t.flags and len(t.correct) == 8 and not any(t.correct.values()) for t in by_role(trials, "real")),
+       "round trip: a refusal in place of a rewrite is a failed message, not a skipped one")
+
+    seen = []
+    run(lambda m: "X\x1b[2J‮\n" + m.plain, oracle(corpus, seen=seen))
+    ok(seen and not any("\x1b" in p or "‮" in p for p in seen) and any("X�\n" in p for p in seen), "round trip: the reader sees a rewrite as receive prints it, sanitized")
+
+    trials, _ = run(lambda m: "X\n" + m.plain, lambda prompt: failed("exit 3"))
+    ok(all(t.error == "exit 3" and t.correct == {} for t in trials), "round trip: a reader's failed call is a trial with an error and no answers")
+    trials, runners = run(lambda m: failed("timeout"), oracle(corpus))
+    ok(all(t.error == "sender: timeout" and t.correct == {} for t in by_role(trials, "real")) and not by_role(trials, "other") and len(by_role(trials, "plain")) == 6,
+       "round trip: a sender's failed call is a real trial with an error; the plain trials still run")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = CallCache(os.path.join(tmp, "calls.jsonl"))
+        first, r1 = run(lambda m: "X\n" + m.plain, oracle(corpus), tokens=0.25, cache=cache)
+        again, r2 = run(lambda m: "X\n" + m.plain, oracle(corpus), tokens=0.25, cache=CallCache(os.path.join(tmp, "calls.jsonl")))
+        ok(first == again and r2["s"].calls == 0 and r2["r"].calls == 0, "round trip: a run started again reuses every finished call and gives the same trials")
 
 
 if __name__ == "__main__":
