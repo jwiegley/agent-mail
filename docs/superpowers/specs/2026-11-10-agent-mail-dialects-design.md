@@ -1,9 +1,13 @@
 # agent-mail dialects: an AI-optimized language for session mail
 
-Status: **approved by John on 2026-11-10, in the ai-language session's pane.
-Nothing is built.** Section 9 records his decisions. Phase 0 (section 6) is
-built by the ai-language session on branch `work/dialects`; the tool changes
-of phases 1 to 3 are mail-dev's, and wait for phase 0's results.
+Status: **closed by John on 2026-11-11, in the ai-language session's pane: "Let's go
+with mail skill changes only."** Phases 1 to 3 are not built: no `Dialect:`
+header, registry, gate in the tool, gloss, audit or capsules. The mail skill in
+nix-config gained three writing rules instead (nix-khr8f). What follows is the
+design as approved on 2026-11-10, kept for the record.
+
+Section 9 records his decisions of 2026-11-10. Phase 0 (section 6) was built
+by the ai-language session on branch `work/dialects`.
 
 Phase 0 ran on 2026-11-10 and 11-11. The result is
 `docs/superpowers/research/2026-11-11-dialect-gate-matrix/REPORT.md`, which
