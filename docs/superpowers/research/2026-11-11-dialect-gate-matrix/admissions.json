@@ -1,0 +1,12 @@
+[
+ {
+  "sender": "gpt-5.6-sol",
+  "reader": "claude-fable-5-2",
+  "dialect": "free/1",
+  "hash": "50597c7d44ba",
+  "messages": 30,
+  "token_saving": 8.07,
+  "doc_tokens": 406,
+  "break_even": 51
+ }
+]
