@@ -34,6 +34,7 @@ import random
 import statistics
 import re
 import sys
+import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 PROGRAM = "dialect-gate"
@@ -41,6 +42,10 @@ DOC_LIMIT = 2048  # bytes; the spec's limit for a dialect document
 HASH_LENGTH = 12
 RUNNERS_PATH = "~/.config/dialect-gate/runners.json"
 CACHE_PATH = "~/.cache/dialect-gate/calls.jsonl"
+
+
+CLOCK = [time.time]  # the self-test puts its own clock here
+PAIR_WINDOW = 900  # seconds: reads further apart than this are not compared for tokens
 
 
 class GateError(Exception):
@@ -528,13 +533,14 @@ class CallCache:
     A call is its runner's id, what the runner is (its model and how it is reached) and its prompt. A reply with an error is never kept."""
 
     def __init__(self, path):
-        self.path, self.replies = path, {}
+        self.path, self.replies, self.times = path, {}, {}
         try:
             with open(path, encoding="utf-8") as f:
                 for line in f:
                     try:
                         row = json.loads(line)
                         self.replies[row["key"]] = Reply(row["text"], row["input_tokens"], row["output_tokens"], None)
+                        self.times[row["key"]] = row.get("at")
                     except (ValueError, KeyError, TypeError):
                         continue  # a line cut short by an interrupted run
         except FileNotFoundError:
@@ -547,19 +553,29 @@ class CallCache:
     def get(self, runner_id, runner, prompt):
         return self.replies.get(self.key(runner_id, runner, prompt))
 
+    def at(self, runner_id, runner, prompt):
+        """When the kept call was made, in seconds since the epoch; None when it is not kept, or was kept before times were."""
+        return self.times.get(self.key(runner_id, runner, prompt))
+
     def put(self, runner_id, runner, prompt, reply):
         key = self.key(runner_id, runner, prompt)
         self.replies[key] = reply
+        self.times[key] = CLOCK[0]()
         with open(self.path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"key": key, "runner": runner_id, "model": runner.model, "text": reply.text,
+            f.write(json.dumps({"key": key, "runner": runner_id, "model": runner.model, "text": reply.text, "at": self.times[key],
                                 "input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens}, ensure_ascii=False) + "\n")
 
 
-def cached_call(cache, runner_id, runner, prompt, keep=None):
+def cached_call(cache, runner_id, runner, prompt, keep=None, near=None):
     """The runner's reply to the prompt: from the cache when the call was already made, else made now and kept. A reply
     with an error is not kept, nor one that KEEP(reply) says the caller cannot use: a client that prints its login or
-    quota message with status 0 must not become a permanent answer."""
+    quota message with status 0 must not become a permanent answer. With NEAR, a time, a kept reply made more than the pair
+    window away from it is made again: a client's own overhead drifts, so two reads are compared for tokens only when made together."""
     reply = cache.get(runner_id, runner, prompt)
+    if reply is not None and near is not None:
+        made = cache.at(runner_id, runner, prompt)
+        if made is not None and abs(made - near) > PAIR_WINDOW:
+            reply = None  # kept too long before or after the read it is paired with: make it again
     if reply is None:
         reply = runner.call(prompt)
         if reply.error is None and (keep is None or keep(reply)):
@@ -574,7 +590,8 @@ def cached_call(cache, runner_id, runner, prompt, keep=None):
 # message's rewrite (other), which measures what guessing scores. A fourth read (doc) gives the plain text under the
 # dialect's prompt: the rewrite's tokens are compared with it, message by message, since the two prompts differ in the body alone.
 
-Trial = collections.namedtuple("Trial", "message_id dialect sender reader role body flags answers correct tokens_in tokens_out sender_tokens_out error")
+Trial = collections.namedtuple("Trial", "message_id dialect sender reader role body flags answers correct tokens_in tokens_out sender_tokens_out error at",
+                               defaults=(None,))
 
 
 def rewrite_prompt(dialect, message):
@@ -636,8 +653,11 @@ class Caller:
     def __init__(self, cache, runners):
         self.cache, self.runners, self.failures = cache, runners, collections.Counter()
 
-    def __call__(self, runner_id, prompt, keep=None):
-        reply = cached_call(self.cache, runner_id, self.runners[runner_id], prompt, keep)
+    def at(self, runner_id, prompt):
+        return self.cache.at(runner_id, self.runners[runner_id], prompt)
+
+    def __call__(self, runner_id, prompt, keep=None, near=None):
+        reply = cached_call(self.cache, runner_id, self.runners[runner_id], prompt, keep, near)
         if reply.error is None:
             self.failures[runner_id] = 0
             return reply
@@ -659,16 +679,18 @@ def lacks_literal(message, text):
     return any(x not in body for f in message.facts for x in f.literals)
 
 
-def _read(call, reader_id, dialect, body, message, role, pair, flags=(), sender_tokens_out=None):
+def _read(call, reader_id, dialect, body, message, role, pair, flags=(), sender_tokens_out=None, near=None):
     """One reader call about BODY with MESSAGE's probes, as a trial."""
-    reply = call(reader_id, read_prompt(dialect, body, message.probes), keep=lambda r: parse_answers(r.text) is not None)
+    prompt = read_prompt(dialect, body, message.probes)
+    reply = call(reader_id, prompt, keep=lambda r: parse_answers(r.text) is not None, near=near)
+    at = call.at(reader_id, prompt)
     if reply.error:
-        return Trial(message.id, *pair, role, body, flags, None, {}, None, None, sender_tokens_out, reply.error)
+        return Trial(message.id, *pair, role, body, flags, None, {}, None, None, sender_tokens_out, reply.error, at)
     answers = parse_answers(reply.text)
     if answers is None:
         flags = flags + ("unparsed",)
     correct = {p.id: answers is not None and grade(p, answers.get(p.id, "")) for p in message.probes}
-    return Trial(message.id, *pair, role, body, flags, answers, correct, reply.input_tokens, reply.output_tokens, sender_tokens_out, None)
+    return Trial(message.id, *pair, role, body, flags, answers, correct, reply.input_tokens, reply.output_tokens, sender_tokens_out, None, at)
 
 
 def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
@@ -696,7 +718,8 @@ def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
         nxt = bodies[(i + 1) % len(corpus)]
         if len(corpus) > 1 and nxt is not None and nxt.strip():
             trials.append(_read(call, reader_id, dialect, nxt, m, "other", pair))
-        trials.append(_read(call, reader_id, dialect, m.plain, m, "doc", pair))
+        made = trials[-1].at if trials[-1].role == "other" and trials[-1].at is not None else next((t.at for t in reversed(trials) if t.role == "real" and t.message_id == m.id), None)
+        trials.append(_read(call, reader_id, dialect, m.plain, m, "doc", pair, near=made))
     return trials
 
 
@@ -759,7 +782,8 @@ def score(trials, corpus, dialect):
     doc_by_id = {t.message_id: t for t in roles["doc"]}
     counted = [t for t in real if not {"not_rewritten", "empty_rewrite"} & set(t.flags)]
     pairs = [(t, doc_by_id.get(t.message_id)) for t in counted]
-    measured = bool(pairs) and all(d is not None and None not in (t.tokens_in, t.tokens_out, d.tokens_in, d.tokens_out) for t, d in pairs)
+    apart = sum(1 for t, d in pairs if d is not None and None not in (t.at, d.at) and abs(t.at - d.at) > PAIR_WINDOW)
+    measured = bool(pairs) and not apart and all(d is not None and None not in (t.tokens_in, t.tokens_out, d.tokens_in, d.tokens_out) for t, d in pairs)
     tokens = sum(t.tokens_in + t.tokens_out for t, _ in pairs) if measured else None
     tokens_plain = sum(d.tokens_in + d.tokens_out for _, d in pairs) if measured else (0 if not pairs else None)
     saved = [d.tokens_in + d.tokens_out - t.tokens_in - t.tokens_out for t, d in pairs] if measured else []
@@ -769,8 +793,10 @@ def score(trials, corpus, dialect):
     doc_tokens = round(sum(costs) / len(costs)) if costs else None
     plain_bytes = sum(len(by_id[t.message_id].plain.encode()) for t in counted)
     byte_ratio = round(sum(len(t.body.encode()) for t in counted) / plain_bytes, 2) if plain_bytes else None
-    fewer = saving is not None and noise is not None and saving - noise > 0
-    not_fewer = saving is not None and noise is not None and saving + noise <= 0
+    # No rewrite can save more tokens than its message has, and a token is at least a byte: a larger saving is drift in the client's counts.
+    drifted = saving is not None and counted and abs(saving) > plain_bytes / len(counted)
+    fewer = saving is not None and noise is not None and saving - noise > 0 and not drifted
+    not_fewer = saving is not None and noise is not None and saving + noise <= 0 and not drifted
     break_even = math.ceil(doc_tokens / saving) if fewer and doc_tokens is not None and doc_tokens > 0 else None
     flags = dict(sorted(collections.Counter(f for t in trials if t.role == "real" for f in t.flags).items()))
 
@@ -804,7 +830,10 @@ def score(trials, corpus, dialect):
     elif costly:
         verdict, reasons = "refused", costly
     elif not measured:
-        verdict, reasons = "unmeasured", ["tokens were not measured: a runner reported no usage, or the run has no doc reads"]
+        verdict, reasons = "unmeasured", ([f"tokens were not measured: {apart} message(s) had the rewrite's read and the plain read made more than {PAIR_WINDOW // 60} minutes apart"]
+                                          if apart else ["tokens were not measured: a runner reported no usage, or the run has no doc reads"])
+    elif drifted:
+        verdict, reasons = "unresolved", [f"the measured token saving of {saving:+.1f} a message is larger than the messages themselves: this client's counts drifted between the paired reads"]
     elif not fewer:
         verdict, reasons = "unresolved", [f"the token saving of {saving:+.1f} a message is within the noise of this runner's counts ({'unknown' if noise is None else format(noise, '.1f')})"]
     else:
@@ -1386,6 +1415,14 @@ def test_runners():
             ok(make_runners({"b": dict(web, base_url=base)})["b"].call("x").error == "bad response", "openai: a body that is not the expected JSON is the error bad response")
         ok(make_runners({"b": dict(web, base_url="http://127.0.0.1:9/v1", timeout=2)})["b"].call("x").error == "unreachable", "openai: a server that does not answer is the error unreachable")
         ok(secret not in open(cache_path).read(), "cache: the key's value is in no cache line")
+        CLOCK[0] = lambda: 5000.0
+        try:
+            timed = FakeRunner("fm", lambda prompt: "x")
+            cached_call(cache, "t2", timed, "when")
+            ok(cache.at("t2", timed, "when") == 5000.0 and CallCache(cache_path).at("t2", timed, "when") == 5000.0 and cache.at("t2", timed, "never") is None,
+               "cache: a kept call records when it was made")
+        finally:
+            CLOCK[0] = time.time
         with open(cache_path, "a") as f:
             f.write('{"key": "trunc')
         ok(CallCache(cache_path).get("k", keyed, "say hello") == Reply("hello", 11, 2, None), "cache: a truncated last line is skipped, and the complete lines load")
@@ -1523,7 +1560,7 @@ def test_roundtrip():
         runners = {"s": FakeRunner("sender-model", sender_of(lambda m: "X\n" + m.plain), 0.25), "r": FakeRunner("reader-model", dies, 0.25)}
         ok("in a row" in (refused(run_pair, corpus, dense, "s", "r", runners, CallCache(path)) or ""), "round trip: a reader that goes down part way stops the run")
         resumed, r2 = run(lambda m: "X\n" + m.plain, oracle(corpus), tokens=0.25, cache=CallCache(path))
-        ok(resumed == whole and r2["s"].calls == 0 and r2["r"].calls == 24 - 7, f"round trip: a run interrupted and started again repeats no finished call and equals an uninterrupted run (reader calls {r2['r'].calls})")
+        ok([t._replace(at=None) for t in resumed] == [t._replace(at=None) for t in whole] and r2["s"].calls == 0 and r2["r"].calls == 24 - 7, f"round trip: a run interrupted and started again repeats no finished call and equals an uninterrupted run (reader calls {r2['r'].calls})")
 
     trials, runners = run(lambda m: "", oracle(corpus))
     real = by_role(trials, "real")
@@ -1560,6 +1597,19 @@ def test_roundtrip():
     ok(why is not None and "'r'" in why and "5" in why and "unreachable" in why and dead.calls == 5,
        f"round trip: five failed calls in a row to one runner stop the run, instead of sending the rest to a server that is down (got {why!r}, {dead.calls} calls)")
 
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "drift.jsonl")
+        CLOCK[0] = lambda: 1000.0
+        try:
+            early, _ = run(lambda m: "X\n" + m.plain, oracle(corpus), cache=CallCache(path))
+            CLOCK[0] = lambda: 1000.0 + PAIR_WINDOW + 60
+            r2 = {"s2": FakeRunner("another-sender", sender_of(lambda m: "Y\n" + m.plain)), "r": FakeRunner("reader-model", oracle(corpus))}
+            late = run_pair(corpus, dense, "s2", "r", r2, CallCache(path))
+        finally:
+            CLOCK[0] = time.time
+        ok(all(t.at == 1000.0 for t in early if t.role in ("real", "doc")), "round trip: a trial records when its read was made")
+        ok(r2["r"].calls == 18 and all(t.at == 1000.0 + PAIR_WINDOW + 60 for t in late if t.role in ("real", "doc")) and all(t.at == 1000.0 for t in by_role(late, "plain")),
+           f"round trip: a doc read cached long before the rewrite's read is made again, so the two are paired in time; the plain reads are reused (reader calls {r2['r'].calls})")
     with tempfile.TemporaryDirectory() as tmp:
         cache = CallCache(os.path.join(tmp, "calls.jsonl"))
         first, r1 = run(lambda m: "X\n" + m.plain, oracle(corpus), tokens=0.25, cache=cache)
@@ -1625,6 +1675,15 @@ def test_admission():
         noisy[i] = noisy[i]._replace(tokens_in=noisy[i].tokens_in + (400 if (i // 4) % 2 else -400))
     cell = score(noisy, c25, dense)
     ok(cell.verdict == "unresolved" and cell.token_noise > abs(cell.token_saving), f"admission: counts that swing by hundreds a call cannot show a saving of ten (got {cell.verdict})")
+    cell = score(fabricate(c25, doc_in=5490), c25, dense)
+    ok(cell.verdict == "unresolved" and cell.token_saving == 5000.0 and "larger than the messages" in cell.reasons[0],
+       f"admission: a saving larger than the messages themselves is a client whose counts drifted, never an admission (got {cell.verdict} {cell.reasons})")
+    apart = [t._replace(at=1000.0) if t.role == "real" else t._replace(at=1000.0 + PAIR_WINDOW + 1) if t.role == "doc" else t for t in fabricate(c25)]
+    cell = score(apart, c25, dense)
+    ok(cell.verdict == "unmeasured" and cell.tokens is None and "apart" in cell.reasons[0],
+       f"admission: reads paired across more than the window prove nothing about tokens, since a client's overhead drifts (got {cell.verdict} {cell.reasons})")
+    near = [t._replace(at=1000.0) if t.role == "real" else t._replace(at=1000.0 + PAIR_WINDOW) if t.role == "doc" else t for t in fabricate(c25)]
+    ok(score(near, c25, dense).verdict == "admitted", "admission: reads paired inside the window count")
     cell = score(fabricate(c25, real_in=510), c25, dense)
     ok(cell.verdict == "refused" and cell.token_saving == -10.0 and "tokens" in cell.reasons[0], "admission: a rewrite that costs more tokens on every message is refused")
 
