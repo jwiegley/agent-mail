@@ -1,0 +1,208 @@
+#!/usr/bin/env -S python3 -I
+"""dialect-gate: measure whether a mail dialect is read as well as plain English, for fewer tokens.
+
+A dialect is a way of writing the body of a session's mail (docs/superpowers/specs/2026-11-10-agent-mail-dialects-design.md).
+It may be used between a sender model and a reader model only after this program has measured that ordered pair:
+the sender rewrites synthetic messages into the dialect, the reader answers closed questions about each rewrite, and
+the answers are scored against facts that are known because the corpus was built from them. No model judges anything.
+
+This program reads no mail, sends none, and never opens ~/Mailbox. It changes nothing in agent-mail.
+
+usage: dialect-gate <command>
+  hash FILE                 print a dialect document's name and hash
+  self-test [SECTION ...]   run the built-in checks
+"""
+
+import argparse
+import collections
+import contextlib
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+PROGRAM = "dialect-gate"
+DOC_LIMIT = 2048  # bytes; the spec's limit for a dialect document
+HASH_LENGTH = 12
+
+
+class GateError(Exception):
+    """A refusal: the message is shown after the program's name, and the command exits 1."""
+
+
+# ---- agent-mail's sanitize ----
+
+_AGENT_MAIL = None
+
+
+def sanitize(text):
+    """Text as agent-mail's receive prints it: the program's own sanitize, loaded from the file beside this directory."""
+    global _AGENT_MAIL
+    if _AGENT_MAIL is None:
+        path = os.path.join(HERE, os.pardir, "agent-mail")
+        loader = importlib.machinery.SourceFileLoader("agent_mail_for_dialect_gate", path)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            loader.exec_module(module)
+        except OSError as e:
+            raise GateError(f"agent-mail's program could not be loaded from {path}: {e.strerror}") from None
+        finally:
+            sys.dont_write_bytecode = keep
+        _AGENT_MAIL = module
+    return _AGENT_MAIL.sanitize(text)
+
+
+# ---- dialect documents ----
+
+Dialect = collections.namedtuple("Dialect", "name hash text")
+PLAIN = Dialect("plain", "", "")
+
+
+def dialect_hash(doc):
+    """The hash that names a dialect document: the first 12 hex digits of the SHA-256 of its bytes."""
+    return hashlib.sha256(doc).hexdigest()[:HASH_LENGTH]
+
+
+def load_dialect(path):
+    """The dialect whose document is the file at PATH; dense-1.md is dense/1."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(DOC_LIMIT + 1)
+    except OSError as e:
+        raise GateError(f"the dialect document {path} could not be read: {e.strerror}") from None
+    if len(raw) > DOC_LIMIT:
+        raise GateError(f"the dialect document {path} is over the limit of {DOC_LIMIT} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GateError(f"the dialect document {path} is not UTF-8") from None
+    if sanitize(text) != text:
+        raise GateError(f"the dialect document {path} holds text that agent-mail's sanitize would change")
+    stem = os.path.basename(path).removesuffix(".md")
+    head, sep, tail = stem.rpartition("-")
+    return Dialect(f"{head}/{tail}" if sep else stem, dialect_hash(raw), text)
+
+
+# ---- commands ----
+
+def build_parser():
+    p = argparse.ArgumentParser(prog=PROGRAM, description="Measure a mail dialect for an ordered pair of models.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    h = sub.add_parser("hash", help="print a dialect document's name and hash")
+    h.add_argument("file")
+    t = sub.add_parser("self-test", help="run the built-in checks")
+    t.add_argument("sections", nargs="*")
+    return p
+
+
+def main(argv):
+    a = build_parser().parse_args(argv)
+    try:
+        if a.cmd == "self-test":
+            return self_test(a.sections)
+        if a.cmd == "hash":
+            d = load_dialect(a.file)
+            print(f"{d.name}@{d.hash}")
+            return 0
+    except GateError as e:
+        print(f"{PROGRAM}: {e}", file=sys.stderr)
+        return 1
+    return 2
+
+
+# ---- self-test ----
+
+CHECKS = 0
+SECTIONS = {}
+
+
+class TestFailed(Exception):
+    pass
+
+
+def ok(cond, what):
+    """One check: count it, or end the self-test with what failed."""
+    global CHECKS
+    if not cond:
+        raise TestFailed(what)
+    CHECKS += 1
+
+
+def section(name):
+    """Register the decorated function as the self-test section NAME."""
+    def register(fn):
+        SECTIONS[name] = fn
+        return fn
+    return register
+
+
+def capture(fn, *args):
+    """Call fn(*args) and return (stdout, status, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        status = fn(*args)
+    return out.getvalue(), status, err.getvalue()
+
+
+def refused(fn, *args):
+    """The message of the GateError that fn(*args) raises, or None when it raises none."""
+    try:
+        fn(*args)
+    except GateError as e:
+        return str(e)
+    return None
+
+
+def self_test(names=()):
+    """Run the named sections, or every section, in the order they are defined. The first failed check ends the run."""
+    unknown = [n for n in names if n not in SECTIONS]
+    if unknown:
+        print(f"{PROGRAM}: no self-test section {unknown[0]!r}; the sections are {', '.join(SECTIONS)}", file=sys.stderr)
+        return 2
+    before = CHECKS
+    try:
+        for name in [n for n in SECTIONS if not names or n in names]:
+            SECTIONS[name]()
+    except TestFailed as e:
+        print(f"{PROGRAM} self-test FAILED: {e}", file=sys.stderr)
+        return 1
+    print(f"{PROGRAM} self-test: {CHECKS - before} checks passed")
+    return 0
+
+
+@section("dialects")
+def test_dialects():
+    import tempfile
+    ok(dialect_hash(b"abc") == "ba7816bf8f01", "dialects: a hash is the first 12 hex digits of the SHA-256")
+    for stem, name in (("dense-1", "dense/1"), ("free-1", "free/1")):
+        path = os.path.join(HERE, stem + ".md")
+        d = load_dialect(path)
+        raw = open(path, "rb").read()
+        ok(d.name == name, f"dialects: {stem}.md is named {name} (got {d.name!r})")
+        ok(len(raw) <= DOC_LIMIT, f"dialects: {stem}.md is at most {DOC_LIMIT} bytes (it is {len(raw)})")
+        ok(d.text == raw.decode("utf-8") and sanitize(d.text) == d.text, f"dialects: {stem}.md is UTF-8 that agent-mail's sanitize leaves unchanged")
+        ok(d.hash == dialect_hash(raw), f"dialects: {stem}.md's hash is its bytes' hash")
+    ok(PLAIN == Dialect("plain", "", ""), "dialects: plain has no document and no hash")
+    with tempfile.TemporaryDirectory() as tmp:
+        big = os.path.join(tmp, "big-1.md")
+        with open(big, "wb") as f:
+            f.write(b"x" * (DOC_LIMIT + 1))
+        ok(str(DOC_LIMIT) in (refused(load_dialect, big) or ""), "dialects: a document of 2,049 bytes is refused, naming the limit")
+        dirty = os.path.join(tmp, "dirty-1.md")
+        with open(dirty, "wb") as f:
+            f.write("a‮b".encode())
+        ok("sanitize" in (refused(load_dialect, dirty) or ""), "dialects: a document that sanitize would change is refused")
+        ok(refused(load_dialect, os.path.join(tmp, "missing-1.md")) is not None, "dialects: a missing document is refused, not a traceback")
+    ok(sanitize("a\x1b[31mb‮c") == "ab�c", "dialects: sanitize is agent-mail's: ANSI removed, a bidi control replaced")
+    out, status, err = capture(main, ["self-test", "nosuch"])
+    ok(status == 2 and out == "" and "nosuch" in err and "dialects" in err, "harness: an unknown section is refused with status 2, naming the sections")
+    out, status, err = capture(main, ["hash", os.path.join(HERE, "dense-1.md")])
+    ok(status == 0 and out == f"dense/1@{load_dialect(os.path.join(HERE, 'dense-1.md')).hash}\n" and err == "", "hash: prints the name and the hash")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
