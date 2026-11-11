@@ -865,6 +865,7 @@ OPCOST_LINES = 40
 DEFAULT_CANDIDATES = (
     ("!", "must act"), ("+", "done"), ("=", "state"), ("-", "not done"), ("?", "unknown"), ("~", "observed"), (">", "next"),
     ("->", "leads to"), ("<-", "because of"), ("=>", "therefore"), ("@", "at"), ("|", "or"), ("x3", "3 times"),
+    ("#ran", "I ran it"), ("#read", "I read it"), ("#told scout", "scout told me"), ("#infer", "I infer it"), ("#guess", "I guess"),
     ("{ran}", "I ran it"), ("{read}", "I read it"), ("{told:scout}", "scout told me"), ("{infer}", "I infer it"), ("{guess}", "I guess"),
     ("→", "leads to"), ("←", "because of"), ("⇒", "therefore"), ("∅", "not done"), ("✓", "done"),
 )
@@ -1561,6 +1562,9 @@ def test_opcost():
         ok(len(marks) == 7 and len(rels) == 6 and all(m in ops for m in marks) and all(r in ops or (r == "xN" and "x3" in ops) for r in rels),
            f"opcost: the default candidates cover every mark and relation of dense/1 (marks {marks}, relations {rels})")
         ok(all(u in ops for u in "→←⇒∅✓"), "opcost: the default candidates include the Unicode alternatives")
+        tags = [line.split()[0] for line in text.split("say how the sender knows the fact:\n")[1].split("A line with no tag")[0].splitlines()]
+        ok(tags == ["#ran", "#read", "#told", "#infer", "#guess"] and all(any(op.split()[0] == t for op in ops) for t in tags),
+           f"opcost: the default candidates cover every tag of dense/1, which are the hash tags the measurement chose (got {tags})")
 
         runners = os.path.join(tmp, "runners.json")
         with open(runners, "w") as f:
