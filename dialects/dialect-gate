@@ -31,6 +31,7 @@ import json
 import math
 import os
 import random
+import statistics
 import re
 import sys
 
@@ -560,8 +561,8 @@ def cached_call(cache, runner_id, runner, prompt):
 #
 # For each message the sender rewrites the plain text into the dialect, and the reader answers the message's probes
 # three times, each in a fresh context: about the rewrite (real), about the plain text (plain), and about the next
-# message's rewrite (other), which measures what guessing scores. One more read (doc) gives the plain text under the
-# dialect's prompt, so that the document's own cost in tokens can be told from a message's.
+# message's rewrite (other), which measures what guessing scores. A fourth read (doc) gives the plain text under the
+# dialect's prompt: the rewrite's tokens are compared with it, message by message, since the two prompts differ in the body alone.
 
 Trial = collections.namedtuple("Trial", "message_id dialect sender reader role body flags answers correct tokens_in tokens_out sender_tokens_out error")
 
@@ -674,15 +675,14 @@ def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
         nxt = bodies[(i + 1) % len(corpus)]
         if len(corpus) > 1 and nxt is not None and nxt.strip():
             trials.append(_read(call, reader_id, dialect, nxt, m, "other", pair))
-    if corpus:
-        trials.append(_read(call, reader_id, dialect, corpus[0].plain, corpus[0], "doc", pair))
+        trials.append(_read(call, reader_id, dialect, m.plain, m, "doc", pair))
     return trials
 
 
 # ---- scores and admission ----
 
 Cell = collections.namedtuple("Cell", "sender reader dialect hash probes retention identifier_exactness action_match guess_rate plain_retention "
-                                      "tokens tokens_plain doc_tokens break_even sender_tokens flags errors verdict reasons")
+                                      "tokens tokens_plain token_saving token_noise doc_tokens break_even sender_tokens flags errors verdict reasons")
 ADMIT_RETENTION = 0.99   # the spec's thresholds (5.6)
 ADMIT_MIN_PROBES = 200
 CONTROL_PLAIN_MIN = 0.95  # below this the reader misreads the plain corpus, and the cell says nothing about the dialect
@@ -728,17 +728,24 @@ def score(trials, corpus, dialect):
             a, b = (t.answers or {}).get(action), (other.answers or {}).get(action)
             matched += a is not None and b is not None and _bare(a) == _bare(b)
 
-    # Tokens: the reader's, for the messages alone. The document reaches a reader once, ahead of the first message in a
-    # dialect it has not seen (spec 5.2), so its cost is measured apart: the doc read against the plain read of the same text.
-    doc = roles["doc"][0] if roles["doc"] else None
-    doc_plain = plain_by_id.get(doc.message_id) if doc else None
-    doc_tokens = doc.tokens_in - doc_plain.tokens_in if doc and doc_plain and None not in (doc.tokens_in, doc_plain.tokens_in) else None
-    counted = [t for t in real if "not_rewritten" not in t.flags and t.message_id in plain_by_id]
-    tokens = None if doc_tokens is None else _total([None if None in (t.tokens_in, t.tokens_out) else (t.tokens_in - doc_tokens if t.tokens_in else 0) + t.tokens_out
-                                                    for t in counted])
-    tokens_plain = _total([None if None in (p.tokens_in, p.tokens_out) else p.tokens_in + p.tokens_out for p in (plain_by_id[t.message_id] for t in counted)])
-    saving = (tokens_plain - tokens) / len(counted) if counted and None not in (tokens, tokens_plain) else None
-    break_even = math.ceil(doc_tokens / saving) if saving and saving > 0 and doc_tokens is not None and doc_tokens > 0 else None
+    # Tokens: the reader's input and output for the rewrite, against the same for the plain text under the same prompt (the doc
+    # read), message by message. A client's own overhead differs from call to call, by hundreds of tokens for some, so the saving
+    # counts only when it is clear of twice its standard error. The document reaches a reader once (spec 5.2), so its cost stands
+    # apart: a doc read less the plain read of the same text, averaged.
+    doc_by_id = {t.message_id: t for t in roles["doc"]}
+    counted = [t for t in real if not {"not_rewritten", "empty_rewrite"} & set(t.flags)]
+    pairs = [(t, doc_by_id.get(t.message_id)) for t in counted]
+    measured = bool(pairs) and all(d is not None and None not in (t.tokens_in, t.tokens_out, d.tokens_in, d.tokens_out) for t, d in pairs)
+    tokens = sum(t.tokens_in + t.tokens_out for t, _ in pairs) if measured else None
+    tokens_plain = sum(d.tokens_in + d.tokens_out for _, d in pairs) if measured else (0 if not pairs else None)
+    saved = [d.tokens_in + d.tokens_out - t.tokens_in - t.tokens_out for t, d in pairs] if measured else []
+    saving = round(sum(saved) / len(saved), 2) if saved else None
+    noise = round(2 * statistics.stdev(saved) / math.sqrt(len(saved)), 2) if len(saved) > 1 else None
+    costs = [d.tokens_in - plain_by_id[i].tokens_in for i, d in doc_by_id.items() if i in plain_by_id and None not in (d.tokens_in, plain_by_id[i].tokens_in)]
+    doc_tokens = round(sum(costs) / len(costs)) if costs else None
+    fewer = saving is not None and noise is not None and saving - noise > 0
+    not_fewer = saving is not None and noise is not None and saving + noise <= 0
+    break_even = math.ceil(doc_tokens / saving) if fewer and doc_tokens is not None and doc_tokens > 0 else None
     flags = dict(sorted(collections.Counter(f for t in trials if t.role == "real" for f in t.flags).items()))
 
     retention, exactness, plain_retention, guess_rate = _rate((right, probes)), _rate(literal), _rate(plain_share), _rate(guess_share)
@@ -749,8 +756,12 @@ def score(trials, corpus, dialect):
         accuracy.append(f"identifier exactness {exactness:.2%} is below 100%")
     if probes and right * 100 < ADMIT_RETENTION * 100 * probes:
         accuracy.append(f"retention {retention:.2%} is below {ADMIT_RETENTION:.0%}")
-    measured = None not in (tokens, tokens_plain)
-    costly = [f"tokens {tokens} are not below plain's {tokens_plain}"] if measured and tokens >= tokens_plain else []
+    if not pairs:
+        costly = ["tokens: no message was rewritten, so nothing is saved"]
+    elif not_fewer:
+        costly = [f"tokens: the rewrite saves {saving:+.1f} a message (noise {noise:.1f}); it is not below plain's"]
+    else:
+        costly = []
     controls = []
     if plain_retention is not None and plain_retention < CONTROL_PLAIN_MIN:
         controls.append(f"plain retention {plain_retention:.0%} is below {CONTROL_PLAIN_MIN:.0%}: this reader misreads the plain corpus")
@@ -762,15 +773,17 @@ def score(trials, corpus, dialect):
         verdict, reasons = "invalid", controls
     elif accuracy:
         verdict, reasons = "refused", accuracy + costly
-    elif not measured:
-        verdict, reasons = "unmeasured", ["tokens were not measured: a runner reported no usage"]
     elif costly:
         verdict, reasons = "refused", costly
+    elif not measured:
+        verdict, reasons = "unmeasured", ["tokens were not measured: a runner reported no usage, or the run has no doc reads"]
+    elif not fewer:
+        verdict, reasons = "unresolved", [f"the token saving of {saving:+.1f} a message is within the noise of this runner's counts ({'unknown' if noise is None else format(noise, '.1f')})"]
     else:
         verdict, reasons = "admitted", []
     first = trials[0]
     return Cell(first.sender, first.reader, dialect.name, dialect.hash, probes, retention, exactness, _rate((matched, compared)), guess_rate, plain_retention,
-                tokens, tokens_plain, doc_tokens, break_even, _total([t.sender_tokens_out for t in real]) if real else None, flags, errors, verdict, tuple(reasons))
+                tokens, tokens_plain, saving, noise, doc_tokens, break_even, _total([t.sender_tokens_out for t in real]) if real else None, flags, errors, verdict, tuple(reasons))
 
 
 # ---- a run's files ----
@@ -828,16 +841,17 @@ def write_report(out_dir):
                         key=lambda a: (a["sender"], a["reader"], a["dialect"]))
     lines = ["# Dialect gate report", "",
              f"Corpus: synthetic, seed {meta['seed']}, {meta['count']} messages, {8 * meta['count']} probes a cell. "
-             f"Admission: identifier exactness 100%, retention at least {ADMIT_RETENTION:.0%} over at least {ADMIT_MIN_PROBES} probes, and fewer reader tokens than plain.", "",
-             "| sender | reader | dialect | probes | retention | identifiers | action match | guess | plain | tokens | plain tokens | doc tokens | break-even | sender out | errors | verdict |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             f"Admission: identifier exactness 100%, retention at least {ADMIT_RETENTION:.0%} over at least {ADMIT_MIN_PROBES} probes, and fewer reader tokens than plain, clear of the noise.", "",
+             "| sender | reader | dialect | probes | retention | identifiers | action match | guess | plain | tokens | plain tokens | saving a message | noise | doc tokens | break-even | sender out | errors | verdict |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for c in cells:
         lines.append(f"| {c.sender} | {c.reader} | {c.dialect}@{c.hash} | {c.probes} | {_pct(c.retention, 2)} | {_pct(c.identifier_exactness, 2)} | {_pct(c.action_match)} | "
-                     f"{_pct(c.guess_rate)} | {_pct(c.plain_retention, 2)} | {_num(c.tokens)} | {_num(c.tokens_plain)} | {_num(c.doc_tokens)} | {_num(c.break_even)} | "
+                     f"{_pct(c.guess_rate)} | {_pct(c.plain_retention, 2)} | {_num(c.tokens)} | {_num(c.tokens_plain)} | {_num(c.token_saving)} | {_num(c.token_noise)} | {_num(c.doc_tokens)} | {_num(c.break_even)} | "
                      f"{_num(c.sender_tokens)} | {c.errors} | {c.verdict} |")
-    lines += ["", "Tokens are the reader's, input plus output, for the messages alone; doc tokens are the dialect document's own cost, paid once by a reader, "
-              "and break-even is the number of messages after which the saving repays it. Guess is the retention on another message's rewrite; "
-              "plain is the retention on the plain text.", "", "## Reasons and flags", ""]
+    lines += ["", "Tokens are the reader's, input plus output, for the rewrites; plain tokens are the same for the plain text under the same prompt. "
+              "The saving is per message, and counts only when it is clear of the noise, which is twice its standard error. Doc tokens are the dialect "
+              "document's own cost, paid once by a reader, and break-even is the number of messages after which the saving repays it. Guess is the "
+              "retention on another message's rewrite; plain is the retention on the plain text.", "", "## Reasons and flags", ""]
     for c in cells:
         flags = ", ".join(f"{k} {v}" for k, v in c.flags.items()) or "none"
         lines.append(f"- {c.sender} to {c.reader}, {c.dialect}: {c.verdict}" + (": " + "; ".join(c.reasons) if c.reasons else "") + f". Flags: {flags}.")
@@ -1383,13 +1397,13 @@ def test_roundtrip():
 
     trials, runners = run(lambda m: m.plain, oracle(corpus))
     real, plain, other, doc = (by_role(trials, r) for r in ("real", "plain", "other", "doc"))
-    ok(len(real) == len(plain) == len(other) == 6 and len(doc) == 1 and len(trials) == 19, f"round trip: 6 messages give 6 real, 6 plain and 6 other trials and one doc trial (got {len(trials)})")
+    ok(len(real) == len(plain) == len(other) == len(doc) == 6 and len(trials) == 24, f"round trip: 6 messages give 6 real, 6 plain, 6 other and 6 doc trials (got {len(trials)})")
     ok(all(len(t.correct) == 8 and all(t.correct.values()) for t in real + plain), "round trip: a reader that reads rightly scores 8 of 8 on real and on plain")
     ok(all("not_rewritten" in t.flags for t in real), "round trip: a sender that returns the plain text is flagged not_rewritten")
     ok(all(len(t.correct) == 8 and not any(t.correct.values()) for t in other), "round trip: the other-message control scores what a reader who cannot guess scores")
     ok(all(t.dialect == "dense/1" and t.sender == "sender-model" and t.reader == "reader-model" for t in trials), "round trip: a trial names the dialect and the two models")
     ok(runners["s"].calls == 6 and runners["r"].calls == 18,
-       f"round trip: 6 sender calls and 18 reader calls, since the doc read of an unchanged rewrite is the first real read again (got {runners['s'].calls} and {runners['r'].calls})")
+       f"round trip: 6 sender calls and 18 reader calls, since the doc read of an unchanged rewrite is its real read again (got {runners['s'].calls} and {runners['r'].calls})")
 
     trials, _ = run(lambda m: "REWRITTEN\n" + m.plain, oracle(corpus), tokens=0.25)
     real = by_role(trials, "real")
@@ -1416,7 +1430,7 @@ def test_roundtrip():
     trials, runners = run(lambda m: "X\n" + m.plain.replace(head[m.id], "HEAD"), oracle(corpus, seen=seen))
     real = by_role(trials, "real")
     ok(all(t.flags == ("literal_dropped",) for t in real), "round trip: a rewrite that lacks a fact's literal is flagged literal_dropped")
-    ok(runners["r"].calls == 19, "round trip: the reader is still asked about a rewrite that dropped a literal")
+    ok(runners["r"].calls == 24, "round trip: the reader is still asked about a rewrite that dropped a literal")
     real_prompts = [p for p in seen if "=== dialect dense/1 ===" in p and "X\n" in p]
     ok(real_prompts and not any(head[m.id] in p for m in corpus for p in real_prompts if f"slug: {m.plain.split()[1]}" in p.split("=== mail ===")[1]),
        "prompts: a literal probe's expected value is in a read prompt only inside the mail")
@@ -1432,7 +1446,7 @@ def test_roundtrip():
     real = by_role(trials, "real")
     ok(all(t.flags == ("empty_rewrite",) and len(t.correct) == 8 and not any(t.correct.values()) and t.error is None for t in real),
        "round trip: an empty rewrite is flagged empty_rewrite and scores 0 of 8: failed, not skipped")
-    ok(runners["r"].calls == 7 and not by_role(trials, "other"), f"round trip: no reader is asked about an empty rewrite: 6 plain reads and the doc read (got {runners['r'].calls})")
+    ok(runners["r"].calls == 12 and not by_role(trials, "other"), f"round trip: no reader is asked about an empty rewrite: 6 plain reads and 6 doc reads (got {runners['r'].calls})")
     trials, _ = run(lambda m: " \x1b[2J\n", oracle(corpus))
     ok(all(t.flags == ("empty_rewrite",) for t in by_role(trials, "real")), "round trip: a rewrite that sanitize reduces to whitespace is empty")
     trials, _ = run(lambda m: "I can't help with that.", oracle(corpus))
@@ -1451,7 +1465,7 @@ def test_roundtrip():
         return failed("exit 3") if turn[0] % 2 else good_reader(prompt)
     trials, _ = run(lambda m: "X\n" + m.plain, flaky)
     broken = [t for t in trials if t.error]
-    ok(len(broken) == 10 and all(t.error == "exit 3" and t.correct == {} and t.answers is None for t in broken), f"round trip: a reader's failed call is a trial with an error and no answers (got {len(broken)})")
+    ok(len(broken) == 12 and all(t.error == "exit 3" and t.correct == {} and t.answers is None for t in broken), f"round trip: a reader's failed call is a trial with an error and no answers (got {len(broken)})")
     odd = {m.id for m in corpus[::2]}
     trials, runners = run(lambda m: failed("timeout") if m.id in odd else "X\n" + m.plain, oracle(corpus))
     real = by_role(trials, "real")
@@ -1471,9 +1485,9 @@ def test_roundtrip():
 
 
 def fabricate(corpus, wrong=(), real_in=490, plain_in=100, out=10, doc_in=500, shave=0, guess=False):
-    """Trials as a pair's run would give them, made by hand: every answer right except the (message id, probe id) pairs
-    in WRONG; a real read costs REAL_IN tokens in, a plain read PLAIN_IN, the doc read DOC_IN, each OUT tokens out;
-    SHAVE tokens are taken off the first real read."""
+    """Trials as a pair's run would give them, made by hand, four a message (real, plain, other, doc): every answer right
+    except the (message id, probe id) pairs in WRONG; a real read costs REAL_IN tokens in, a plain read PLAIN_IN, a doc read
+    DOC_IN, each OUT tokens out; SHAVE tokens are taken off the first real read."""
     trials = []
     for i, m in enumerate(corpus):
         answers = {p.id: p.expected for p in m.probes}
@@ -1482,7 +1496,7 @@ def fabricate(corpus, wrong=(), real_in=490, plain_in=100, out=10, doc_in=500, s
         trials.append(Trial(m.id, *pair, "real", "x", (), answers, real, real_in - (shave if i == 0 else 0), out, 7, None))
         trials.append(Trial(m.id, *pair, "plain", m.plain, (), answers, {p.id: True for p in m.probes}, plain_in, out, None, None))
         trials.append(Trial(m.id, *pair, "other", "y", (), {}, {p.id: guess for p in m.probes}, real_in, out, None, None))
-    trials.append(Trial(corpus[0].id, "dense/1", "S", "R", "doc", corpus[0].plain, (), {}, {p.id: True for p in corpus[0].probes}, doc_in, out, None, None))
+        trials.append(Trial(m.id, *pair, "doc", m.plain, (), answers, {p.id: True for p in m.probes}, doc_in, out, None, None))
     return trials
 
 
@@ -1496,14 +1510,15 @@ def test_admission():
     dense = load_dialect(os.path.join(HERE, "dense-1.md"))
     c25, c24, c50 = make_corpus(1, 25), make_corpus(1, 24), make_corpus(1, 50)
 
-    # doc_in 500 against plain_in 100 makes the document 400 tokens; a real read of 490 in is then 90 for the message, 100 with its 10 out,
-    # against plain's 110.
+    # A doc read is the plain text under the dialect's prompt: 500 in. A real read is the rewrite under the same prompt: 490 in.
+    # So each rewrite saves 10 tokens, and the document itself costs a doc read less a plain read: 400.
     cell = score(fabricate(c25, pick_probes(c25, "choice", 2)), c25, dense)
     ok(cell.verdict == "admitted" and cell.reasons == () and cell.probes == 200 and cell.retention == 0.99 and cell.identifier_exactness == 1.0,
        f"admission: 198 of 200 probes right with every literal right and fewer tokens is admitted (got {cell.verdict} {cell.reasons})")
     ok((cell.sender, cell.reader, cell.dialect, cell.hash) == ("S", "R", "dense/1", dense.hash), "admission: a cell names its pair, its dialect and the dialect's hash")
-    ok(cell.doc_tokens == 400 and cell.tokens == 25 * 100 and cell.tokens_plain == 25 * 110 and cell.sender_tokens == 25 * 7,
-       f"admission: tokens are the reader's for the messages alone, the document's cost apart (got {cell.doc_tokens}, {cell.tokens}, {cell.tokens_plain})")
+    ok(cell.doc_tokens == 400 and cell.tokens == 25 * 500 and cell.tokens_plain == 25 * 510 and cell.sender_tokens == 25 * 7,
+       f"admission: tokens compare the rewrite with the plain text under the same prompt, the document's cost apart (got {cell.doc_tokens}, {cell.tokens}, {cell.tokens_plain})")
+    ok(cell.token_saving == 10.0 and cell.token_noise == 0.0, f"admission: the saving is per message, with twice its standard error as the noise (got {cell.token_saving} and {cell.token_noise})")
     ok(cell.break_even == 40, f"admission: the document's 400 tokens are repaid after 40 messages that each save 10 (got {cell.break_even})")
     ok(cell.plain_retention == 1.0 and cell.guess_rate == 0.0 and cell.action_match == 1.0 and cell.errors == 0, "admission: the controls and the action match are reported")
 
@@ -1516,36 +1531,47 @@ def test_admission():
        f"admission: one wrong literal among 400 probes is refused for identifier exactness, at 99.75% retention (got {cell.reasons})")
     cell = score(fabricate(c25, real_in=500), c25, dense)
     ok(cell.verdict == "refused" and cell.tokens == cell.tokens_plain and len(cell.reasons) == 1 and "tokens" in cell.reasons[0], f"admission: tokens equal to plain's are refused (got {cell.reasons})")
+    cell = score(fabricate(c25, real_in=499), c25, dense)
+    ok(cell.verdict == "admitted" and cell.token_saving == 1.0, "admission: one token saved on every message is admitted")
     cell = score(fabricate(c25, real_in=500, shave=1), c25, dense)
-    ok(cell.verdict == "admitted" and cell.tokens == cell.tokens_plain - 1, "admission: one token below plain's is admitted")
+    ok(cell.verdict == "unresolved" and cell.tokens == cell.tokens_plain - 1 and 0 < cell.token_saving < cell.token_noise and "noise" in cell.reasons[0],
+       f"admission: one token saved on one message of 25 is within the noise: unresolved, never admitted (got {cell.verdict} {cell.token_saving} {cell.token_noise})")
+    noisy = fabricate(c25)
+    for i in range(0, len(noisy), 4):
+        noisy[i] = noisy[i]._replace(tokens_in=noisy[i].tokens_in + (400 if (i // 4) % 2 else -400))
+    cell = score(noisy, c25, dense)
+    ok(cell.verdict == "unresolved" and cell.token_noise > abs(cell.token_saving), f"admission: counts that swing by hundreds a call cannot show a saving of ten (got {cell.verdict})")
+    cell = score(fabricate(c25, real_in=510), c25, dense)
+    ok(cell.verdict == "refused" and cell.token_saving == -10.0 and "tokens" in cell.reasons[0], "admission: a rewrite that costs more tokens on every message is refused")
 
     trials = fabricate(c25)
-    trials[3] = trials[3]._replace(tokens_in=None)
+    trials[4] = trials[4]._replace(tokens_in=None)
     cell = score(trials, c25, dense)
     ok(cell.verdict == "unmeasured" and cell.tokens is None and "tokens" in cell.reasons[0], f"admission: perfect scores with an unmeasured token count are unmeasured, never admitted (got {cell.verdict})")
     trials = fabricate(c25, pick_probes(c25, "literal", 1))
-    trials[3] = trials[3]._replace(tokens_in=None)
+    trials[4] = trials[4]._replace(tokens_in=None)
     ok(score(trials, c25, dense).verdict == "refused", "admission: a failed accuracy score is refused whether or not tokens were measured")
     trials = fabricate(c25)
-    trials[-1] = trials[-1]._replace(tokens_in=None)
-    ok(score(trials, c25, dense).verdict == "unmeasured", "admission: an unmeasured document read leaves the pair unmeasured")
+    trials[3] = trials[3]._replace(tokens_in=None)
+    ok(score(trials, c25, dense).verdict == "unmeasured", "admission: an unmeasured doc read leaves the pair unmeasured")
+    ok(score([t for t in fabricate(c25) if t.role != "doc"], c25, dense).verdict == "unmeasured", "admission: a run without doc reads has no token comparison, and is unmeasured")
     trials = fabricate(c25)
-    trials[6] = Trial(trials[6].message_id, "dense/1", "S", "R", "real", "", (), None, {}, None, None, None, "exit 3")
+    trials[8] = Trial(trials[8].message_id, "dense/1", "S", "R", "real", "", (), None, {}, None, None, None, "exit 3")
     cell = score(trials, c25, dense)
     ok(cell.verdict == "incomplete" and cell.errors == 1 and "1" in cell.reasons[0], f"admission: one errored call makes the pair incomplete (got {cell.verdict} {cell.reasons})")
 
     trials = fabricate(c25)
-    for i in (0, 3):
+    for i in (0, 4):
         trials[i] = trials[i]._replace(flags=("not_rewritten",))
     cell = score(trials, c25, dense)
-    ok(cell.tokens == 23 * 100 and cell.tokens_plain == 23 * 110 and cell.flags == {"not_rewritten": 2}, "admission: a message that was not rewritten is left out of both token sums, and the flag is counted")
+    ok(cell.tokens == 23 * 500 and cell.tokens_plain == 23 * 510 and cell.flags == {"not_rewritten": 2}, "admission: a message that was not rewritten is left out of both token sums, and the flag is counted")
     trials = [t._replace(flags=("not_rewritten",)) if t.role == "real" else t for t in fabricate(c25)]
     cell = score(trials, c25, dense)
     ok(cell.verdict == "refused" and "tokens" in cell.reasons[0], "admission: a sender that rewrote nothing saves nothing, and is refused")
 
     cell = score(fabricate(c25, guess=True), c25, dense)
     ok(cell.verdict == "invalid" and "guess" in cell.reasons[0], f"admission: a guess rate above 40% makes the cell invalid, whatever its scores (got {cell.verdict})")
-    trials = [t._replace(correct={k: False for k in t.correct}) if t.role == "plain" and i < 9 else t for i, t in enumerate(fabricate(c25))]
+    trials = [t._replace(correct={k: False for k in t.correct}) if t.role == "plain" and i < 12 else t for i, t in enumerate(fabricate(c25))]
     cell = score(trials, c25, dense)
     ok(cell.verdict == "invalid" and "plain" in cell.reasons[0], f"admission: a reader that reads plain English below 95% makes the cell invalid (got {cell.verdict} {cell.reasons})")
     trials = fabricate(c25)

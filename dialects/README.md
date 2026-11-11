@@ -18,6 +18,7 @@ For an ordered pair, sender model and reader model, and one dialect:
 2. The reader answers the probes about the rewrite, as `receive` would print it.
 3. The reader answers the same probes about the plain text. This is the baseline.
 4. The reader answers them about the next message's rewrite. This is what guessing scores.
+5. The reader answers them about the plain text under the dialect's prompt (the doc read). The rewrite's tokens are compared with this read, since the two prompts differ in the body alone.
 
 Every call is a fresh context. The harness reads no mail and sends none.
 
@@ -68,13 +69,15 @@ A run directory holds one corpus (`--seed`, `--count`; 30 messages is 240 probes
 | action match | Messages where the reader names the same ask from the rewrite as from the plain text |
 | guess | Retention on another message's rewrite; high means the probes can be answered without the mail |
 | plain | Retention on the plain text |
-| tokens, plain tokens | The reader's input and output tokens for the messages alone, rewrite against plain. Messages the sender did not rewrite are left out of both |
+| tokens, plain tokens | The reader's input and output tokens for the rewrites, and for the plain text under the same prompt. Messages the sender did not rewrite are left out of both |
+| saving a message, noise | The mean saving per message, and twice its standard error. A client's own overhead differs from call to call (by hundreds of tokens for Codex), so a saving counts only when it is clear of the noise |
 | doc tokens, break-even | The document's own cost, which a reader pays once, and the number of messages after which the saving repays it |
 | sender out | The sender's output tokens for the rewrites |
 
 Verdicts:
 
-- `admitted`: identifiers 100%, retention at least 99% over at least 200 probes, and fewer tokens than plain.
+- `admitted`: identifiers 100%, retention at least 99% over at least 200 probes, and fewer tokens than plain, clear of the noise.
+- `unresolved`: the accuracy passed, but the token saving is within the noise of the runner's counts. Never an admission.
 - `refused`: one of those failed; the reasons say which.
 - `unmeasured`: the accuracy passed, but a runner reported no token usage. Never an admission.
 - `incomplete`: a call failed. Run the pair again; finished calls are reused.
