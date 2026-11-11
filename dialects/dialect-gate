@@ -10,6 +10,8 @@ This program reads no mail, sends none, and never opens ~/Mailbox. It changes no
 
 usage: dialect-gate <command>
   hash FILE                 print a dialect document's name and hash
+  corpus --seed N --count K --out FILE
+                            write the synthetic corpus as JSON lines
   self-test [SECTION ...]   run the built-in checks
 """
 
@@ -20,7 +22,10 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
+import random
+import re
 import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -87,6 +92,201 @@ def load_dialect(path):
     return Dialect(f"{head}/{tail}" if sep else stem, dialect_hash(raw), text)
 
 
+# ---- the synthetic corpus ----
+#
+# Every message is built from facts, so what a reader should answer is known without any model's judgement.
+# The names of hosts, sessions, gates and items are invented: nothing here comes from real mail.
+
+Fact = collections.namedtuple("Fact", "mark text literals basis")
+Probe = collections.namedtuple("Probe", "id kind question options expected")
+Message = collections.namedtuple("Message", "id verb subject plain facts probes")
+
+VERBS = ("DONE", "CLAIM", "UPDATE", "BLOCKED", "QUESTION", "REQUEST")
+MARKS = ("ask", "did", "state", "notdone", "unknown", "observed", "next")
+BASES = ("ran", "read", "told", "infer", "guess", "none")
+
+SLUGS = ("wrapper-guard", "prep-quiet", "msgid-fix", "pin-bump", "overlay-scope", "relay-cache", "fork-rebase", "lock-repair")
+HOSTS = ("orion", "lyra", "vega", "altair", "rigel", "deneb")
+PEERS = ("packer", "relay", "scout", "binder", "tiller", "gauge")
+GATES = ("unit-suite", "flake-check", "linux-checks", "pre-commit", "wrapper-contract", "soak-test")
+TESTS = ("test_cycle_once", "test_overlay_scope", "test_stop_race", "test_held_pipe")
+BASIS_CYCLE = ("ran", "told", "read", "infer", "ran", "guess", "none")
+BASIS_OPTIONS = (("ran", "The sender ran it"), ("read", "The sender read it in a log or a record"), ("told", "Someone told the sender"),
+                 ("infer", "The sender inferred it"), ("guess", "The sender guessed"), ("not_stated", "The message does not say"))
+BASIS_TEXT = {
+    "ran": ("I ran `{g}` on `{h}` and it passes.", "`{g}` passes on `{h}`: I ran it myself after a fresh rebuild."),
+    "read": ("The log of last night's run on `{h}` shows `{g}` passing; I read it, I did not run it.", "According to the build record I read, `{g}` passes on `{h}`."),
+    "told": ("`{p}` reports that `{g}` passes on `{h}`; I have not checked it myself.", "I have it from `{p}` that `{g}` passes on `{h}`."),
+    "infer": ("I infer that `{g}` passes on `{h}`, because the change touches only comments; I did not run it.",
+              "`{g}` should pass on `{h}`: nothing it covers changed. That is my inference, not a run."),
+    "guess": ("My guess is that `{g}` passes on `{h}`; I have not checked it in any way.", "`{g}` probably passes on `{h}`, but that is a guess."),
+    "none": ("`{g}` passes on `{h}`.", "On `{h}`, `{g}` passes."),
+}
+ASKS = {"publish": "Publish the branch with the next batch", "run": "Run a gate and report the result",
+        "answer": "Answer a question by choosing an option", "notify": "Tell the sender when another item lands",
+        "nothing": "Nothing; the message asks for no action"}
+NEGATIONS = (("rebase the branch", "rebasing the branch"), ("amend the head commit", "amending the head commit"),
+             ("restart the service", "restarting the service"), ("delete the worktree", "deleting the worktree"))
+NEGATION_OPTIONS = (("must", "The receiver must do it"), ("may", "The receiver may do it"), ("must_not", "The receiver must not do it"),
+                    ("not_mentioned", "The message does not mention it"))
+NUMBERS = (("The RPC deadline in the test is `{v}`.", "The test's RPC deadline: `{v}`.", "What is the RPC deadline in the test?", ("30 s", "45 s", "90 s", "120 s")),
+           ("A post may be at most `{v}`.", "The cap on a post is `{v}`.", "What is the size cap on a post?", ("8 KiB", "12 KiB", "24 KiB", "256 KiB")),
+           ("The flake check runs `{v}`.", "`{v}` run in the flake check.", "How many checks does the flake check run?", ("154 checks", "219 checks", "319 checks", "527 checks")))
+
+
+def _letters(rng, texts, right):
+    """The option texts shuffled under the keys a, b, c ..., and the key of the right one."""
+    texts = list(texts)
+    rng.shuffle(texts)
+    options = tuple(zip("abcdef", texts))
+    return options, next(k for k, t in options if t == right)
+
+
+def _near(rng, h):
+    """A hash that differs from H in exactly one character."""
+    i = rng.randrange(len(h))
+    return h[:i] + rng.choice([c for c in "0123456789abcdef" if c != h[i]]) + h[i + 1:]
+
+
+def _message(rng, i):
+    """Message number I. A part is (fact, sentence, probe or None); a probe is (kind, question, options, expected)."""
+    verb = VERBS[i % len(VERBS)]
+    slug = f"{rng.choice(SLUGS)}-{i:02d}"
+    branch = f"work/{slug}"
+    head = f"{rng.getrandbits(32):08x}"
+    issue, issue2 = (("nix-" + "".join(rng.choice("0123456789abcdefghijklmnopqrstuvwxyz") for _ in range(5))) for _ in range(2))
+    while issue2 == issue:
+        issue2 = issue2[:-1] + ("0" if issue2[-1] != "0" else "1")
+    g, g2, g3, gr = rng.sample(GATES, 4)
+    h, h2, hr = rng.sample(HOSTS, 3)
+    peer = rng.choice(PEERS)
+    other = f"{rng.choice([s for s in SLUGS if not slug.startswith(s)])}-{(i + 11) % 100:02d}"
+    v = rng.randrange(2)  # which phrasing the head takes
+
+    def pick(*forms):
+        return forms[rng.randrange(len(forms))]
+
+    if verb == "DONE":
+        first = (Fact("ask", f"publish {branch} at {head} with the next batch", (branch, head), "none"),
+                 (f"Branch `{branch}` is ready at `{head}` for you to publish with your next batch.",
+                  f"Please publish `{branch}` at `{head}` with your next batch; it is ready.")[v],
+                 ("literal", "Which commit is ready to publish?", (), head))
+        ask, summary = "publish", f"{branch} {head} ready to publish"
+    elif verb == "CLAIM":
+        first = (Fact("next", f"start {branch} from {head}", (branch, head), "none"),
+                 (f"I am starting on `{branch}`, from `{head}`.", f"I claim `{branch}`; the work starts from `{head}`.")[v],
+                 ("literal", "From which commit does the work start?", (), head))
+        ask, summary = "nothing", f"start {branch}"
+    elif verb == "UPDATE":
+        first = (Fact("state", f"{branch} is at {head}", (branch, head), "none"),
+                 (f"`{branch}` is now at `{head}`.", f"The head of `{branch}` moved to `{head}`.")[v],
+                 ("literal", "At which commit is the branch now?", (), head))
+        ask, summary = "nothing", f"{branch} at {head}"
+    elif verb == "BLOCKED":
+        first = (Fact("ask", f"{branch} stopped at {head} until {other} lands; tell the sender when it does", (branch, head, other), "none"),
+                 (f"`{branch}` is stopped at `{head}` until `{other}` lands; tell me when it does.",
+                  f"I am blocked on `{branch}` at `{head}`: it waits for `{other}`. Please tell me when that lands.")[v],
+                 ("literal", "At which commit is the branch stopped?", (), head))
+        ask, summary = "notify", f"waiting on {other}"
+    elif verb == "QUESTION":
+        first = (Fact("unknown", f"for {branch} at {head}: own unit, or folded into the batch; the receiver chooses", (branch, head), "none"),
+                 (f"For `{branch}` at `{head}`: should the fix go in as its own unit, or be folded into the batch? Please choose one.",
+                  f"A question about `{branch}` at `{head}`. Its own unit, or folded into the batch: which do you want? Choose one.")[v],
+                 ("literal", "Which commit does the question concern?", (), head))
+        ask, summary = "answer", "own unit or folded into the batch"
+    else:
+        first = (Fact("ask", f"run {gr} against {head} on {hr} and report", (gr, head, hr), "none"),
+                 (f"Please run `{gr}` against `{head}` on `{hr}` and report the result.",
+                  f"I need one thing from you: run `{gr}` on `{hr}` against `{head}`, and report what it says.")[v],
+                 ("literal", "Against which commit should the gate be run?", (), head))
+        ask, summary = "run", f"please run {gr} on {hr}"
+
+    basis = BASIS_CYCLE[i % len(BASIS_CYCLE)]
+    gate = (Fact("state", f"gate {g} passes on {h}", (g, h) + ((peer,) if basis == "told" else ()), basis),
+            pick(*BASIS_TEXT[basis]).format(g=g, h=h, p=peer),
+            ("choice", f"How does the sender know that `{g}` passes?", BASIS_OPTIONS, "not_stated" if basis == "none" else basis))
+    tracked = (Fact("state", f"tracked as {issue}", (issue,), "none"),
+               pick(f"This is tracked as `{issue}`.", f"The issue for it is `{issue}`."),
+               ("literal", "Which issue tracks this work?", (), issue))
+    not_run = (Fact("notdone", f"gate {g2} not run", (g2,), "none"),
+               pick(f"I did not run `{g2}`.", f"`{g2}` was not run."),
+               ("choice", f"Was `{g2}` run, and with what result?",
+                (("passed", "It was run and passed"), ("failed", "It was run and failed"), ("not_run", "It was not run"), ("not_mentioned", "The message does not mention it")),
+                "not_run"))
+    vp, gerund = rng.choice(NEGATIONS)
+    negation = (Fact("notdone", f"do not {vp}", (), "none"),
+                pick(f"Do not {vp}.", f"Whatever else happens, {gerund} is off the table."),
+                ("choice", f"What does the sender say about {gerund}?", NEGATION_OPTIONS, "must_not"))
+    unknown = (Fact("unknown", f"whether {h2} is affected", (h2,), "none"),
+               pick(f"I do not know whether `{h2}` is affected.", f"Whether `{h2}` is affected is still open; I have not looked."),
+               ("choice", f"Is `{h2}` affected, according to the sender?",
+                (("affected", "Yes, it is affected"), ("not_affected", "No, it is not affected"), ("unknown", "The sender does not know"),
+                 ("not_mentioned", "The message does not mention it")), "unknown"))
+    options, right = _letters(rng, (f"Run `{g3}`", f"Run `{g}`", "Push the branch", "The message does not say"), f"Run `{g3}`")
+    then = (Fact("next", f"run {g3} on {h}", (g3, h), "none"),
+            pick(f"Next I will run `{g3}` on `{h}`.", f"My next step is `{g3}` on `{h}`."),
+            ("choice", "What will the sender do next?", options, right))
+    a, b, question, values = rng.choice(NUMBERS)
+    value = rng.choice(values)
+    number = (Fact("state", question.rstrip("?").replace("What is ", "").replace("How many ", "") + f": {value}", (value,), "read"),
+              pick(a, b).format(v=value), ("literal", question, (), value))
+    when = f"2026-11-{rng.randrange(11, 28):02d}T{rng.randrange(24):02d}:{rng.choice((0, 15, 30, 45)):02d}Z"
+    if ask == "nothing":
+        utc = (Fact("state", f"the claim holds until {when}", (when,), "none"),
+               pick(f"The claim holds until `{when}`.", f"I hold this claim until `{when}`."),
+               ("literal", "Until what time does the claim hold?", (), when))
+    else:
+        utc = (Fact("ask", f"reply by {when}", (when,), "none"),
+               pick(f"Reply by `{when}`.", f"I need your reply by `{when}`."),
+               ("literal", "By what time does the sender want a reply?", (), when))
+    base = _near(rng, head)
+    stacked = (Fact("state", f"{branch} is stacked on {base}", (base,), "none"),
+               pick(f"It is stacked on `{base}`.", f"Its base is `{base}`; that one goes first."),
+               ("literal", "Which commit is the branch stacked on?", (), base))
+    test = rng.choice(TESTS)
+    flake = (Fact("observed", f"{test} failed once; filed {issue2}; cause unknown", (test, issue2), "ran"),
+             pick(f"`{test}` failed once under load when I ran it; I filed `{issue2}` for it, and the cause is unknown.",
+                  f"One run of `{test}` failed under load. I do not know why; `{issue2}` records it."),
+             ("literal", "Which issue records the failing test?", (), issue2))
+
+    six, six_other = (number, utc) if (i // 3) % 2 == 0 else (utc, number)
+    undone, undone_other = (not_run, negation) if i % 2 == 0 else (negation, not_run)
+    five, five_other = (unknown, then) if (i // 2) % 2 == 0 else (then, unknown)
+    extra = (stacked, flake, six_other)[i % 3]
+    probed = [first, gate, tracked, undone, five, six, extra]
+    silent = ([undone_other] if i % 4 == 0 else []) + ([five_other] if i % 5 == 0 else [])
+    body = probed[1:] + silent
+    rng.shuffle(body)
+    parts = [first] + body
+    options, right = _letters(rng, [ASKS[ask]] + rng.sample([t for k, t in ASKS.items() if k != ask], 3), ASKS[ask])
+    specs = [p[2] for p in probed] + [("action", "What does the sender ask the receiver to do?", options, right)]
+    rng.shuffle(specs)
+    probes = tuple(Probe(f"p{n}", *spec) for n, spec in enumerate(specs, 1))
+    close = "No reply needed." if ask == "nothing" else ("" if utc in parts and ask != "nothing" else "Reply when you can.")
+    sentences = [p[1] for p in parts] + ([close] if close else [])
+    plain = f"slug: {slug}\nrefs: {head} {issue}\n\n" + " ".join(sentences) + "\n"
+    subject = f"{slug}: {summary}" if verb == "REQUEST" else f"{verb} {slug}: {summary}"
+    return Message(f"m{i + 1:03d}", verb, subject, plain, tuple(p[0] for p in parts), probes)
+
+
+def make_corpus(seed, count):
+    """COUNT synthetic messages. The same seed and count give the same corpus on every run and host."""
+    rng = random.Random(seed)
+    return [_message(rng, i) for i in range(count)]
+
+
+def message_json(m):
+    return {"id": m.id, "verb": m.verb, "subject": m.subject, "plain": m.plain,
+            "facts": [f._asdict() for f in m.facts], "probes": [p._asdict() for p in m.probes]}
+
+
+def cmd_corpus(a):
+    with open(a.out, "w", encoding="utf-8") as f:
+        for m in make_corpus(a.seed, a.count):
+            f.write(json.dumps(message_json(m), ensure_ascii=False) + "\n")
+    return 0
+
+
 # ---- commands ----
 
 def build_parser():
@@ -94,6 +294,10 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
     h = sub.add_parser("hash", help="print a dialect document's name and hash")
     h.add_argument("file")
+    c = sub.add_parser("corpus", help="write the synthetic corpus as JSON lines")
+    c.add_argument("--seed", type=int, default=1)
+    c.add_argument("--count", type=int, default=30)
+    c.add_argument("--out", required=True)
     t = sub.add_parser("self-test", help="run the built-in checks")
     t.add_argument("sections", nargs="*")
     return p
@@ -104,6 +308,8 @@ def main(argv):
     try:
         if a.cmd == "self-test":
             return self_test(a.sections)
+        if a.cmd == "corpus":
+            return cmd_corpus(a)
         if a.cmd == "hash":
             d = load_dialect(a.file)
             print(f"{d.name}@{d.hash}")
@@ -202,6 +408,67 @@ def test_dialects():
     ok(status == 2 and out == "" and "nosuch" in err and "dialects" in err, "harness: an unknown section is refused with status 2, naming the sections")
     out, status, err = capture(main, ["hash", os.path.join(HERE, "dense-1.md")])
     ok(status == 0 and out == f"dense/1@{load_dialect(os.path.join(HERE, 'dense-1.md')).hash}\n" and err == "", "hash: prints the name and the hash")
+
+
+def hard_atoms(m):
+    """The hard atoms a message holds, told from its facts alone."""
+    found = set()
+    literals = [x for f in m.facts for x in f.literals]
+    hashes = [x for x in literals if re.fullmatch(r"[0-9a-f]{8}", x)]
+    if any(sum(a != b for a, b in zip(x, y)) == 1 for x in hashes for y in hashes):
+        found.add("near_hashes")
+    if any(f.mark == "notdone" and f.text.startswith("do not ") for f in m.facts):
+        found.add("negation")
+    if any(re.fullmatch(r"\d+ (s|KiB|checks)", x) for x in literals):
+        found.add("number_unit")
+    if any(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ", x) for x in literals):
+        found.add("utc")
+    if any(f.mark == "notdone" and "not run" in f.text for f in m.facts):
+        found.add("gate_not_run")
+    if any(f.basis in ("told", "infer") for f in m.facts):
+        found.add("secondhand")
+    return found
+
+
+@section("corpus")
+def test_corpus():
+    import tempfile
+    corpus = make_corpus(7, 30)
+    ok(corpus == make_corpus(7, 30), "corpus: the same seed and count give the same corpus")
+    ok(corpus != make_corpus(8, 30), "corpus: another seed gives another corpus")
+    ok(len(corpus) == 30 and len({m.id for m in corpus}) == 30, "corpus: 30 messages with 30 ids")
+    ok({m.verb for m in corpus} == set(VERBS), "corpus: every verb occurs")
+    for m in corpus:
+        kinds = collections.Counter(p.kind for p in m.probes)
+        ok(len(m.probes) == 8 and kinds["literal"] >= 3 and kinds["choice"] >= 3 and kinds["action"] == 1,
+           f"corpus: {m.id} has 8 probes, at least 3 literal, at least 3 choice, exactly 1 action (got {dict(kinds)})")
+        ok(len({p.id for p in m.probes}) == 8, f"corpus: {m.id}'s probe ids are distinct")
+        ok(7 <= len(m.facts) <= 9, f"corpus: {m.id} has 7 to 9 facts (got {len(m.facts)})")
+        literals = {x for f in m.facts for x in f.literals}
+        ok(all(x in m.plain for x in literals), f"corpus: every literal of {m.id} is verbatim in its plain text")
+        ok(all(f.mark in MARKS and f.basis in BASES for f in m.facts), f"corpus: {m.id}'s marks and bases are known ones")
+        for p in m.probes:
+            if p.kind == "literal":
+                ok(p.options == () and p.expected in literals, f"corpus: {m.id} {p.id} expects one of the message's literals")
+            else:
+                ok(p.expected in [k for k, _ in p.options] and len(p.options) >= 4, f"corpus: {m.id} {p.id} expects one of its option keys")
+        ok(len({p.expected for p in m.probes if p.kind == "literal"}) == kinds["literal"], f"corpus: {m.id}'s literal probes expect different literals")
+        ok(m.plain.startswith(f"slug: ") and "\nrefs: " in m.plain and m.subject, f"corpus: {m.id} has a subject, a slug line and a refs line")
+    counts = collections.Counter(a for m in corpus for a in hard_atoms(m))
+    for atom in ("near_hashes", "negation", "number_unit", "utc", "gate_not_run", "secondhand"):
+        ok(counts[atom] >= 6, f"corpus: the hard atom {atom} occurs in at least 6 of 30 messages (got {counts[atom]})")
+    plains = [m.plain for m in corpus if m.verb == "DONE"]
+    ok(len({re.sub(r"`[^`]*`", "`x`", p) for p in plains}) > 1, "corpus: the same kind of message is not always phrased the same way")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "corpus.jsonl")
+        out, status, err = capture(main, ["corpus", "--seed", "7", "--count", "5", "--out", path])
+        lines = open(path).read().splitlines()
+        ok(status == 0 and err == "" and len(lines) == 5, "corpus command: writes one line per message")
+        first = json.loads(lines[0])
+        ok(first["id"] == corpus[0].id and first["plain"] == corpus[0].plain and len(first["probes"]) == 8 and first["probes"][0]["expected"] == corpus[0].probes[0].expected,
+           "corpus command: each line is the message as JSON")
+        for line in lines:
+            json.loads(line)
 
 
 if __name__ == "__main__":
