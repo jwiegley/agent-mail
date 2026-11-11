@@ -1,0 +1,69 @@
+# Dialects and the dialect gate
+
+A dialect is a way of writing the body of a session's mail. The design is `docs/superpowers/specs/2026-11-10-agent-mail-dialects-design.md`. Nothing here changes `agent-mail`: this directory holds the draft dialect documents and the program that measures them.
+
+- `dense-1.md` is `dense/1`: one fact per line, with marks, relations and a tag that says how the sender knows each fact.
+- `free-1.md` is `free/1`: no grammar, for pairs of models that pass the gate for it.
+- `dialect-gate` measures whether one model can write a dialect and another read it as well as plain English, for fewer tokens.
+
+A dialect is named by the first 12 hex digits of its document's SHA-256: `dialect-gate hash dense-1.md` prints `dense/1@<hash>`. Editing a document makes a new dialect.
+
+## What the gate measures
+
+The corpus is synthetic. Each message is built from facts, so the right answer to every question about it is known and no model judges another. A message has eight probes: identifiers to copy exactly, closed choices (was the gate run; how does the sender know), and what the sender asks of the receiver. Some atoms are there because prose loses them: two hashes one character apart, a negated instruction, a number with its unit, a UTC time, a gate that was not run, a claim the sender only inferred.
+
+For an ordered pair, sender model and reader model, and one dialect:
+
+1. The sender rewrites each message into the dialect.
+2. The reader answers the probes about the rewrite, as `receive` would print it.
+3. The reader answers the same probes about the plain text. This is the baseline.
+4. The reader answers them about the next message's rewrite. This is what guessing scores.
+
+Every call is a fresh context. The harness reads no mail and sends none.
+
+## Running it
+
+Runners are in `~/.config/dialect-gate/runners.json`, one entry per model:
+
+```json
+{"qwen":   {"kind": "openai", "model": "<model id>", "base_url": "http://127.0.0.1:<port>/v1", "metered": false},
+ "claude": {"kind": "cmd", "model": "<name>", "argv": ["claude", "-p", "--output-format", "json"], "parse": "claude-json", "metered": false}}
+```
+
+- `openai` is an OpenAI-compatible server for a local model. `key_env` names an environment variable that holds its key, when it needs one.
+- `cmd` is a command that takes the prompt on standard input and prints the answer: a subscription's own client. It runs in an empty directory, without the agent-deck, agent-mail and Claude job variables. `parse` is `text` (no token counts) or `claude-json`.
+- Every entry must say `"metered": false`, and a base URL at `api.openai.com`, `api.anthropic.com` or `openrouter.ai` is refused. The gate makes no metered API call.
+
+```sh
+dialect-gate run --dialect dialects/dense-1.md --sender claude --reader qwen --out ~/.cache/dialect-gate/pilot
+dialect-gate report ~/.cache/dialect-gate/pilot
+```
+
+A run directory holds one corpus (`--seed`, `--count`; 30 messages is 240 probes) and any number of pairs. Finished calls are kept in `~/.cache/dialect-gate/calls.jsonl`, so a run that was interrupted repeats none of them when started again. Run local models one at a time.
+
+## Reading the report
+
+| Column | Meaning |
+|---|---|
+| retention | Probes answered rightly about the rewrite |
+| identifiers | The same, over the probes that ask for an identifier |
+| action match | Messages where the reader names the same ask from the rewrite as from the plain text |
+| guess | Retention on another message's rewrite; high means the probes can be answered without the mail |
+| plain | Retention on the plain text |
+| tokens, plain tokens | The reader's input and output tokens for the messages alone, rewrite against plain. Messages the sender did not rewrite are left out of both |
+| doc tokens, break-even | The document's own cost, which a reader pays once, and the number of messages after which the saving repays it |
+| sender out | The sender's output tokens for the rewrites |
+
+Verdicts:
+
+- `admitted`: identifiers 100%, retention at least 99% over at least 200 probes, and fewer tokens than plain.
+- `refused`: one of those failed; the reasons say which.
+- `unmeasured`: the accuracy passed, but a runner reported no token usage. Never an admission.
+- `incomplete`: a call failed. Run the pair again; finished calls are reused.
+- `invalid`: a control failed, so the cell says nothing about the dialect. Either the reader misread the plain text (below 95%) or guessing scored too well (above 40%).
+
+`admissions.json` lists the admitted cells as sender model, reader model, dialect and hash.
+
+## Checks
+
+`dialect-gate self-test` runs the built-in checks with scripted models; it reaches no real one.

@@ -12,6 +12,9 @@ usage: dialect-gate <command>
   hash FILE                 print a dialect document's name and hash
   corpus --seed N --count K --out FILE
                             write the synthetic corpus as JSON lines
+  run --dialect FILE --sender ID --reader ID --out DIR [--seed N] [--count K] [--runners FILE] [--cache FILE]
+                            measure one ordered pair of models for one dialect, and write DIR's report
+  report DIR                score a run directory again
   self-test [SECTION ...]   run the built-in checks
 """
 
@@ -23,6 +26,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import math
 import os
 import random
 import re
@@ -32,6 +36,8 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 PROGRAM = "dialect-gate"
 DOC_LIMIT = 2048  # bytes; the spec's limit for a dialect document
 HASH_LENGTH = 12
+RUNNERS_PATH = "~/.config/dialect-gate/runners.json"
+CACHE_PATH = "~/.cache/dialect-gate/calls.jsonl"
 
 
 class GateError(Exception):
@@ -605,6 +611,209 @@ def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
     return trials
 
 
+# ---- scores and admission ----
+
+Cell = collections.namedtuple("Cell", "sender reader dialect hash probes retention identifier_exactness action_match guess_rate plain_retention "
+                                      "tokens tokens_plain doc_tokens break_even sender_tokens flags errors verdict reasons")
+ADMIT_RETENTION = 0.99   # the spec's thresholds (5.6)
+ADMIT_MIN_PROBES = 200
+CONTROL_PLAIN_MIN = 0.95  # below this the reader misreads the plain corpus, and the cell says nothing about the dialect
+CONTROL_GUESS_MAX = 0.40  # above this the probes can be answered without the mail
+
+
+def _share(trials, corpus_by_id, kind=None):
+    """(right, asked) over the probes of TRIALS, or over those of one kind."""
+    right = asked = 0
+    for t in trials:
+        for p in corpus_by_id[t.message_id].probes:
+            if p.id in t.correct and kind in (None, p.kind):
+                asked += 1
+                right += bool(t.correct[p.id])
+    return right, asked
+
+
+def _rate(pair):
+    return pair[0] / pair[1] if pair[1] else None
+
+
+def _total(values):
+    return None if any(v is None for v in values) else sum(values)
+
+
+def score(trials, corpus, dialect):
+    """The cell of one ordered pair of models for one dialect, from every trial of its run."""
+    by_id = {m.id: m for m in corpus}
+    roles = {role: [t for t in trials if t.role == role and not t.error] for role in ("real", "plain", "other", "doc")}
+    real, plain = roles["real"], roles["plain"]
+    plain_by_id = {t.message_id: t for t in plain}
+    errors = sum(1 for t in trials if t.error)
+    right, probes = _share(real, by_id)
+    literal = _share(real, by_id, "literal")
+    plain_share, guess_share = _share(plain, by_id), _share(roles["other"], by_id)
+
+    matched = compared = 0
+    for t in real:
+        other = plain_by_id.get(t.message_id)
+        action = next(p.id for p in by_id[t.message_id].probes if p.kind == "action")
+        if other is not None:
+            compared += 1
+            a, b = (t.answers or {}).get(action), (other.answers or {}).get(action)
+            matched += a is not None and b is not None and _bare(a) == _bare(b)
+
+    # Tokens: the reader's, for the messages alone. The document reaches a reader once, ahead of the first message in a
+    # dialect it has not seen (spec 5.2), so its cost is measured apart: the doc read against the plain read of the same text.
+    doc = roles["doc"][0] if roles["doc"] else None
+    doc_plain = plain_by_id.get(doc.message_id) if doc else None
+    doc_tokens = doc.tokens_in - doc_plain.tokens_in if doc and doc_plain and None not in (doc.tokens_in, doc_plain.tokens_in) else None
+    counted = [t for t in real if "not_rewritten" not in t.flags and t.message_id in plain_by_id]
+    tokens = None if doc_tokens is None else _total([None if None in (t.tokens_in, t.tokens_out) else (t.tokens_in - doc_tokens if t.tokens_in else 0) + t.tokens_out
+                                                    for t in counted])
+    tokens_plain = _total([None if None in (p.tokens_in, p.tokens_out) else p.tokens_in + p.tokens_out for p in (plain_by_id[t.message_id] for t in counted)])
+    saving = (tokens_plain - tokens) / len(counted) if counted and None not in (tokens, tokens_plain) else None
+    break_even = math.ceil(doc_tokens / saving) if saving and saving > 0 and doc_tokens is not None and doc_tokens > 0 else None
+    flags = dict(sorted(collections.Counter(f for t in trials if t.role == "real" for f in t.flags).items()))
+
+    retention, exactness, plain_retention, guess_rate = _rate((right, probes)), _rate(literal), _rate(plain_share), _rate(guess_share)
+    accuracy = []
+    if probes < ADMIT_MIN_PROBES:
+        accuracy.append(f"{probes} probes are fewer than {ADMIT_MIN_PROBES}")
+    if literal[0] != literal[1]:
+        accuracy.append(f"identifier exactness {exactness:.2%} is below 100%")
+    if probes and right * 100 < ADMIT_RETENTION * 100 * probes:
+        accuracy.append(f"retention {retention:.2%} is below {ADMIT_RETENTION:.0%}")
+    measured = None not in (tokens, tokens_plain)
+    costly = [f"tokens {tokens} are not below plain's {tokens_plain}"] if measured and tokens >= tokens_plain else []
+    controls = []
+    if plain_retention is not None and plain_retention < CONTROL_PLAIN_MIN:
+        controls.append(f"plain retention {plain_retention:.0%} is below {CONTROL_PLAIN_MIN:.0%}: this reader misreads the plain corpus")
+    if guess_rate is not None and guess_rate > CONTROL_GUESS_MAX:
+        controls.append(f"guess rate {guess_rate:.0%} is above {CONTROL_GUESS_MAX:.0%}: the probes can be answered without the mail")
+    if errors:
+        verdict, reasons = "incomplete", [f"{errors} call(s) failed; run the pair again"]
+    elif controls:
+        verdict, reasons = "invalid", controls
+    elif accuracy:
+        verdict, reasons = "refused", accuracy + costly
+    elif not measured:
+        verdict, reasons = "unmeasured", ["tokens were not measured: a runner reported no usage"]
+    elif costly:
+        verdict, reasons = "refused", costly
+    else:
+        verdict, reasons = "admitted", []
+    first = trials[0]
+    return Cell(first.sender, first.reader, dialect.name, dialect.hash, probes, retention, exactness, _rate((matched, compared)), guess_rate, plain_retention,
+                tokens, tokens_plain, doc_tokens, break_even, _total([t.sender_tokens_out for t in real]) if real else None, flags, errors, verdict, tuple(reasons))
+
+
+# ---- a run's files ----
+
+def write_run(out_dir, meta, trials):
+    """Write a run directory's meta.json and trials.jsonl, each under a temporary name first."""
+    for name, text in (("meta.json", json.dumps(meta, indent=1, sort_keys=True) + "\n"),
+                       ("trials.jsonl", "".join(json.dumps(t._asdict(), ensure_ascii=False) + "\n" for t in trials))):
+        path = os.path.join(out_dir, name)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
+
+
+def load_meta(out_dir):
+    try:
+        with open(os.path.join(out_dir, "meta.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise GateError(f"{out_dir}/meta.json could not be read: {e}") from None
+
+
+def load_trials(out_dir):
+    try:
+        with open(os.path.join(out_dir, "trials.jsonl"), encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f]
+        return [Trial(**dict(row, flags=tuple(row["flags"]))) for row in rows]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        raise GateError(f"{out_dir}/trials.jsonl could not be read: {e}") from None
+
+
+def _pct(x, digits=1):
+    return "-" if x is None else f"{x * 100:.{digits}f}%"
+
+
+def _num(x):
+    return "-" if x is None else str(x)
+
+
+def write_report(out_dir):
+    """Score every pair in a run directory and write matrix.json, admissions.json and REPORT.md. Returns the cells."""
+    meta = load_meta(out_dir)
+    if meta is None:
+        raise GateError(f"{out_dir} holds no run: there is no meta.json")
+    trials, corpus = load_trials(out_dir), make_corpus(meta["seed"], meta["count"])
+    groups = {}
+    for t in trials:
+        groups.setdefault((t.dialect, t.sender, t.reader), []).append(t)
+    cells = [score(ts, corpus, Dialect(name, meta["dialects"].get(name, ""), "")) for (name, _, _), ts in groups.items()]
+    admissions = sorted(({"sender": c.sender, "reader": c.reader, "dialect": c.dialect, "hash": c.hash} for c in cells if c.verdict == "admitted"),
+                        key=lambda a: (a["sender"], a["reader"], a["dialect"]))
+    lines = ["# Dialect gate report", "",
+             f"Corpus: synthetic, seed {meta['seed']}, {meta['count']} messages, {8 * meta['count']} probes a cell. "
+             f"Admission: identifier exactness 100%, retention at least {ADMIT_RETENTION:.0%} over at least {ADMIT_MIN_PROBES} probes, and fewer reader tokens than plain.", "",
+             "| sender | reader | dialect | probes | retention | identifiers | action match | guess | plain | tokens | plain tokens | doc tokens | break-even | sender out | errors | verdict |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for c in cells:
+        lines.append(f"| {c.sender} | {c.reader} | {c.dialect}@{c.hash} | {c.probes} | {_pct(c.retention, 2)} | {_pct(c.identifier_exactness, 2)} | {_pct(c.action_match)} | "
+                     f"{_pct(c.guess_rate)} | {_pct(c.plain_retention, 2)} | {_num(c.tokens)} | {_num(c.tokens_plain)} | {_num(c.doc_tokens)} | {_num(c.break_even)} | "
+                     f"{_num(c.sender_tokens)} | {c.errors} | {c.verdict} |")
+    lines += ["", "Tokens are the reader's, input plus output, for the messages alone; doc tokens are the dialect document's own cost, paid once by a reader, "
+              "and break-even is the number of messages after which the saving repays it. Guess is the retention on another message's rewrite; "
+              "plain is the retention on the plain text.", "", "## Reasons and flags", ""]
+    for c in cells:
+        flags = ", ".join(f"{k} {v}" for k, v in c.flags.items()) or "none"
+        lines.append(f"- {c.sender} to {c.reader}, {c.dialect}: {c.verdict}" + (": " + "; ".join(c.reasons) if c.reasons else "") + f". Flags: {flags}.")
+    files = (("matrix.json", json.dumps({"seed": meta["seed"], "count": meta["count"], "dialects": meta["dialects"],
+                                         "thresholds": {"retention": ADMIT_RETENTION, "min_probes": ADMIT_MIN_PROBES, "plain_min": CONTROL_PLAIN_MIN, "guess_max": CONTROL_GUESS_MAX},
+                                         "cells": [c._asdict() for c in cells]}, indent=1) + "\n"),
+             ("admissions.json", json.dumps(admissions, indent=1) + "\n"), ("REPORT.md", "\n".join(lines) + "\n"))
+    for name, text in files:
+        with open(os.path.join(out_dir, name), "w", encoding="utf-8") as f:
+            f.write(text)
+    return cells
+
+
+def cmd_run(a):
+    runners, dialect = load_runners(a.runners), load_dialect(a.dialect)
+    for rid in (a.sender, a.reader):
+        if rid not in runners:
+            raise GateError(f"no runner {rid!r}; the runners are {', '.join(runners)}")
+    os.makedirs(a.out, exist_ok=True)
+    meta = load_meta(a.out) or {"seed": a.seed, "count": a.count, "dialects": {}}
+    if (meta["seed"], meta["count"]) != (a.seed, a.count):
+        raise GateError(f"{a.out} holds runs of seed {meta['seed']} and count {meta['count']}; a directory holds one corpus, so use another for seed {a.seed} and count {a.count}")
+    if meta["dialects"].get(dialect.name, dialect.hash) != dialect.hash:
+        raise GateError(f"{a.out} holds runs of {dialect.name}@{meta['dialects'][dialect.name]}; this document is {dialect.name}@{dialect.hash}, so use another directory")
+    cache_path = os.path.expanduser(a.cache)
+    os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
+    trials = run_pair(make_corpus(a.seed, a.count), dialect, a.sender, a.reader, runners, CallCache(cache_path))
+    triple = (dialect.name, runners[a.sender].model, runners[a.reader].model)
+    kept = [t for t in load_trials(a.out) if (t.dialect, t.sender, t.reader) != triple]
+    meta["dialects"][dialect.name] = dialect.hash
+    write_run(a.out, meta, kept + trials)
+    cell = next(c for c in write_report(a.out) if (c.dialect, c.sender, c.reader) == triple)
+    print(f"{cell.sender} to {cell.reader}, {cell.dialect}@{cell.hash}: {cell.verdict}" + (": " + "; ".join(cell.reasons) if cell.reasons else ""))
+    print(os.path.join(a.out, "REPORT.md"))
+    return 0
+
+
+def cmd_report(a):
+    cells = write_report(a.dir)
+    print(f"{len(cells)} cell(s), {sum(c.verdict == 'admitted' for c in cells)} admitted")
+    print(os.path.join(a.dir, "REPORT.md"))
+    return 0
+
+
 # ---- commands ----
 
 def build_parser():
@@ -616,6 +825,17 @@ def build_parser():
     c.add_argument("--seed", type=int, default=1)
     c.add_argument("--count", type=int, default=30)
     c.add_argument("--out", required=True)
+    r = sub.add_parser("run", help="measure one ordered pair of models for one dialect")
+    r.add_argument("--runners", default=RUNNERS_PATH)
+    r.add_argument("--dialect", required=True, help="the dialect's document")
+    r.add_argument("--sender", required=True)
+    r.add_argument("--reader", required=True)
+    r.add_argument("--seed", type=int, default=1)
+    r.add_argument("--count", type=int, default=30)
+    r.add_argument("--out", required=True, help="the run directory; one corpus, any number of pairs")
+    r.add_argument("--cache", default=CACHE_PATH)
+    w = sub.add_parser("report", help="score a run directory again and write its report")
+    w.add_argument("dir")
     t = sub.add_parser("self-test", help="run the built-in checks")
     t.add_argument("sections", nargs="*")
     return p
@@ -626,6 +846,11 @@ def main(argv):
     try:
         if a.cmd == "self-test":
             return self_test(a.sections)
+        if a.cmd == "run":
+            a.runners = os.path.expanduser(a.runners)
+            return cmd_run(a)
+        if a.cmd == "report":
+            return cmd_report(a)
         if a.cmd == "corpus":
             return cmd_corpus(a)
         if a.cmd == "hash":
@@ -1062,6 +1287,122 @@ def test_roundtrip():
         first, r1 = run(lambda m: "X\n" + m.plain, oracle(corpus), tokens=0.25, cache=cache)
         again, r2 = run(lambda m: "X\n" + m.plain, oracle(corpus), tokens=0.25, cache=CallCache(os.path.join(tmp, "calls.jsonl")))
         ok(first == again and r2["s"].calls == 0 and r2["r"].calls == 0, "round trip: a run started again reuses every finished call and gives the same trials")
+
+
+def fabricate(corpus, wrong=(), real_in=490, plain_in=100, out=10, doc_in=500, shave=0, guess=False):
+    """Trials as a pair's run would give them, made by hand: every answer right except the (message id, probe id) pairs
+    in WRONG; a real read costs REAL_IN tokens in, a plain read PLAIN_IN, the doc read DOC_IN, each OUT tokens out;
+    SHAVE tokens are taken off the first real read."""
+    trials = []
+    for i, m in enumerate(corpus):
+        answers = {p.id: p.expected for p in m.probes}
+        real = {p.id: (m.id, p.id) not in wrong for p in m.probes}
+        pair = ("dense/1", "S", "R")
+        trials.append(Trial(m.id, *pair, "real", "x", (), answers, real, real_in - (shave if i == 0 else 0), out, 7, None))
+        trials.append(Trial(m.id, *pair, "plain", m.plain, (), answers, {p.id: True for p in m.probes}, plain_in, out, None, None))
+        trials.append(Trial(m.id, *pair, "other", "y", (), {}, {p.id: guess for p in m.probes}, real_in, out, None, None))
+    trials.append(Trial(corpus[0].id, "dense/1", "S", "R", "doc", corpus[0].plain, (), {}, {p.id: True for p in corpus[0].probes}, doc_in, out, None, None))
+    return trials
+
+
+def pick_probes(corpus, kind, n):
+    return [(m.id, p.id) for m in corpus for p in m.probes if p.kind == kind][:n]
+
+
+@section("admission")
+def test_admission():
+    import tempfile
+    dense = load_dialect(os.path.join(HERE, "dense-1.md"))
+    c25, c24, c50 = make_corpus(1, 25), make_corpus(1, 24), make_corpus(1, 50)
+
+    # doc_in 500 against plain_in 100 makes the document 400 tokens; a real read of 490 in is then 90 for the message, 100 with its 10 out,
+    # against plain's 110.
+    cell = score(fabricate(c25, pick_probes(c25, "choice", 2)), c25, dense)
+    ok(cell.verdict == "admitted" and cell.reasons == () and cell.probes == 200 and cell.retention == 0.99 and cell.identifier_exactness == 1.0,
+       f"admission: 198 of 200 probes right with every literal right and fewer tokens is admitted (got {cell.verdict} {cell.reasons})")
+    ok((cell.sender, cell.reader, cell.dialect, cell.hash) == ("S", "R", "dense/1", dense.hash), "admission: a cell names its pair, its dialect and the dialect's hash")
+    ok(cell.doc_tokens == 400 and cell.tokens == 25 * 100 and cell.tokens_plain == 25 * 110 and cell.sender_tokens == 25 * 7,
+       f"admission: tokens are the reader's for the messages alone, the document's cost apart (got {cell.doc_tokens}, {cell.tokens}, {cell.tokens_plain})")
+    ok(cell.break_even == 40, f"admission: the document's 400 tokens are repaid after 40 messages that each save 10 (got {cell.break_even})")
+    ok(cell.plain_retention == 1.0 and cell.guess_rate == 0.0 and cell.action_match == 1.0 and cell.errors == 0, "admission: the controls and the action match are reported")
+
+    cell = score(fabricate(c25, pick_probes(c25, "choice", 3)), c25, dense)
+    ok(cell.verdict == "refused" and len(cell.reasons) == 1 and "retention" in cell.reasons[0], f"admission: 197 of 200 is refused, naming retention (got {cell.reasons})")
+    cell = score(fabricate(c24), c24, dense)
+    ok(cell.verdict == "refused" and len(cell.reasons) == 1 and "192" in cell.reasons[0] and "200" in cell.reasons[0], f"admission: 192 probes, all right, are too few (got {cell.reasons})")
+    cell = score(fabricate(c50, pick_probes(c50, "literal", 1)), c50, dense)
+    ok(cell.verdict == "refused" and cell.retention == 0.9975 and len(cell.reasons) == 1 and "identifier" in cell.reasons[0],
+       f"admission: one wrong literal among 400 probes is refused for identifier exactness, at 99.75% retention (got {cell.reasons})")
+    cell = score(fabricate(c25, real_in=500), c25, dense)
+    ok(cell.verdict == "refused" and cell.tokens == cell.tokens_plain and len(cell.reasons) == 1 and "tokens" in cell.reasons[0], f"admission: tokens equal to plain's are refused (got {cell.reasons})")
+    cell = score(fabricate(c25, real_in=500, shave=1), c25, dense)
+    ok(cell.verdict == "admitted" and cell.tokens == cell.tokens_plain - 1, "admission: one token below plain's is admitted")
+
+    trials = fabricate(c25)
+    trials[3] = trials[3]._replace(tokens_in=None)
+    cell = score(trials, c25, dense)
+    ok(cell.verdict == "unmeasured" and cell.tokens is None and "tokens" in cell.reasons[0], f"admission: perfect scores with an unmeasured token count are unmeasured, never admitted (got {cell.verdict})")
+    trials = fabricate(c25, pick_probes(c25, "literal", 1))
+    trials[3] = trials[3]._replace(tokens_in=None)
+    ok(score(trials, c25, dense).verdict == "refused", "admission: a failed accuracy score is refused whether or not tokens were measured")
+    trials = fabricate(c25)
+    trials[-1] = trials[-1]._replace(tokens_in=None)
+    ok(score(trials, c25, dense).verdict == "unmeasured", "admission: an unmeasured document read leaves the pair unmeasured")
+    trials = fabricate(c25)
+    trials[6] = Trial(trials[6].message_id, "dense/1", "S", "R", "real", "", (), None, {}, None, None, None, "exit 3")
+    cell = score(trials, c25, dense)
+    ok(cell.verdict == "incomplete" and cell.errors == 1 and "1" in cell.reasons[0], f"admission: one errored call makes the pair incomplete (got {cell.verdict} {cell.reasons})")
+
+    trials = fabricate(c25)
+    for i in (0, 3):
+        trials[i] = trials[i]._replace(flags=("not_rewritten",))
+    cell = score(trials, c25, dense)
+    ok(cell.tokens == 23 * 100 and cell.tokens_plain == 23 * 110 and cell.flags == {"not_rewritten": 2}, "admission: a message that was not rewritten is left out of both token sums, and the flag is counted")
+    trials = [t._replace(flags=("not_rewritten",)) if t.role == "real" else t for t in fabricate(c25)]
+    cell = score(trials, c25, dense)
+    ok(cell.verdict == "refused" and "tokens" in cell.reasons[0], "admission: a sender that rewrote nothing saves nothing, and is refused")
+
+    cell = score(fabricate(c25, guess=True), c25, dense)
+    ok(cell.verdict == "invalid" and "guess" in cell.reasons[0], f"admission: a guess rate above 40% makes the cell invalid, whatever its scores (got {cell.verdict})")
+    trials = [t._replace(correct={k: False for k in t.correct}) if t.role == "plain" and i < 9 else t for i, t in enumerate(fabricate(c25))]
+    cell = score(trials, c25, dense)
+    ok(cell.verdict == "invalid" and "plain" in cell.reasons[0], f"admission: a reader that reads plain English below 95% makes the cell invalid (got {cell.verdict} {cell.reasons})")
+    trials = fabricate(c25)
+    trials[0] = trials[0]._replace(answers=dict(trials[0].answers, **{p.id: "zz" for p in c25[0].probes if p.kind == "action"}))
+    ok(score(trials, c25, dense).action_match == 24 / 25, "admission: the action match compares the reader's own answer on the rewrite with its answer on the plain text")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        corpus = make_corpus(5, 4)
+        plain_of = {m.plain: m for m in corpus}
+        runners = os.path.join(tmp, "runners.json")
+        with open(runners, "w") as f:
+            json.dump({"s": {"kind": "fake", "model": "sm", "replies": {}}, "r": {"kind": "fake", "model": "rm", "replies": {}}}, f)
+        out_dir = os.path.join(tmp, "run")
+        argv = ["run", "--runners", runners, "--dialect", os.path.join(HERE, "dense-1.md"), "--sender", "s", "--reader", "r",
+                "--seed", "5", "--count", "4", "--out", out_dir, "--cache", os.path.join(tmp, "calls.jsonl")]
+        out, status, err = capture(main, argv)
+        ok(status == 0 and err == "", f"run: a run with fake runners finishes (status {status}, {err!r})")
+        names = sorted(os.listdir(out_dir))
+        ok(names == ["REPORT.md", "admissions.json", "matrix.json", "meta.json", "trials.jsonl"], f"run: writes the trials, the matrix, the report and the admissions (got {names})")
+        matrix = json.load(open(os.path.join(out_dir, "matrix.json")))
+        ok(len(matrix["cells"]) == 1 and matrix["cells"][0]["sender"] == "sm" and matrix["cells"][0]["verdict"] == "invalid" and matrix["seed"] == 5 and matrix["count"] == 4,
+           "run: the matrix holds the pair's cell, with its verdict")
+        ok(json.load(open(os.path.join(out_dir, "admissions.json"))) == [], "run: a cell that is not admitted is not in the admissions")
+        report = open(os.path.join(out_dir, "REPORT.md")).read()
+        ok("| sm | rm | dense/1@" in report and "invalid" in report and "empty_rewrite" in report, "run: the report has the cell's row, its verdict and its flags")
+        before = open(os.path.join(out_dir, "trials.jsonl")).read()
+        capture(main, argv)
+        ok(open(os.path.join(out_dir, "trials.jsonl")).read() == before, "run: the same pair run again replaces its trials, and doubles none")
+        out, status, err = capture(main, argv[:argv.index("--seed")] + ["--seed", "6", "--count", "4", "--out", out_dir, "--cache", os.path.join(tmp, "calls.jsonl")])
+        ok(status == 1 and "seed" in err, "run: a directory holds one corpus; another seed there is refused")
+
+        good = fabricate(c25)
+        os.mkdir(os.path.join(tmp, "good"))
+        write_run(os.path.join(tmp, "good"), {"seed": 1, "count": 25, "dialects": {"dense/1": dense.hash}}, good)
+        out, status, err = capture(main, ["report", os.path.join(tmp, "good")])
+        ok(status == 0 and json.load(open(os.path.join(tmp, "good", "admissions.json"))) == [{"sender": "S", "reader": "R", "dialect": "dense/1", "hash": dense.hash}],
+           "report: an admitted cell is listed in the admissions, with its hash")
+        ok(load_trials(os.path.join(tmp, "good")) == good, "report: trials read back from the file equal the trials written")
 
 
 if __name__ == "__main__":
