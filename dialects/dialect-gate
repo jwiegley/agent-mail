@@ -124,7 +124,7 @@ BASIS_OPTIONS = (("ran", "The sender ran it"), ("read", "The sender read it in a
 BASIS_TEXT = {
     "ran": ("I ran `{g}` on `{h}` and it passes.", "`{g}` passes on `{h}`: I ran it myself after a fresh rebuild."),
     "read": ("The log of last night's run on `{h}` shows `{g}` passing; I read it, I did not run it.", "According to the build record I read, `{g}` passes on `{h}`."),
-    "told": ("`{p}` reports that `{g}` passes on `{h}`; I have not checked it myself.", "I have it from `{p}` that `{g}` passes on `{h}`."),
+    "told": ("`{p}` told me that `{g}` passes on `{h}`; I have not checked it myself.", "I have it from `{p}`, who told me so, that `{g}` passes on `{h}`."),
     "infer": ("I infer that `{g}` passes on `{h}`, because the change touches only comments; I did not run it.",
               "`{g}` should pass on `{h}`: nothing it covers changed. That is my inference, not a run."),
     "guess": ("My guess is that `{g}` passes on `{h}`; I have not checked it in any way.", "`{g}` probably passes on `{h}`, but that is a guess."),
@@ -304,7 +304,7 @@ Reply = collections.namedtuple("Reply", "text input_tokens output_tokens error")
 METERED_HOSTS = ("api.openai.com", "api.anthropic.com", "openrouter.ai")
 SCRUBBED_PREFIXES = ("AGENTDECK_", "AGENT_MAIL_", "CLAUDE_JOB")
 DEFAULT_TIMEOUT = 600
-PARSES = ("text", "claude-json")
+PARSES = ("text", "claude-json", "codex-json")
 
 
 def failed(error):
@@ -320,9 +320,11 @@ def parse_claude_json(stdout):
     cache-creation and the cache-read ones together: all three are read by the model."""
     try:
         data = json.loads(stdout)
-        if not isinstance(data, dict) or not isinstance(data.get("result"), str):
-            return failed("bad output")
     except ValueError:
+        return failed("bad output")
+    if isinstance(data, list):  # an array of events: the result event is the answer
+        data = next((e for e in reversed(data) if isinstance(e, dict) and e.get("type") == "result"), None)
+    if not isinstance(data, dict) or not isinstance(data.get("result"), str):
         return failed("bad output")
     if data.get("is_error"):
         return failed("cli error")
@@ -331,16 +333,42 @@ def parse_claude_json(stdout):
     return Reply(data["result"], None if parts[0] is None else sum(p or 0 for p in parts), _count(usage.get("output_tokens")), None)
 
 
-class CmdRunner:
-    """A command that takes the prompt on standard input and prints the answer."""
+def parse_codex_json(stdout):
+    """The reply in the JSON lines that `codex exec --json` prints: the last agent message, and the usage of the turn."""
+    text, usage = None, {}
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind, item = event.get("type"), event.get("item")
+        if kind in ("turn.failed", "error"):
+            return failed("cli error")
+        if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            text = item["text"]
+        if kind == "turn.completed" and isinstance(event.get("usage"), dict):
+            usage = event["usage"]
+    if text is None:
+        return failed("bad output")
+    return Reply(text, _count(usage.get("input_tokens")), _count(usage.get("output_tokens")), None)
 
-    def __init__(self, model, argv, parse, timeout):
+
+class CmdRunner:
+    """A command that takes the prompt on standard input and prints the answer. It runs in a fresh empty directory, without the
+    agent-deck, agent-mail and Claude job variables and without those its entry's unset list names: a client started from inside a
+    session must not take that session's identity."""
+
+    def __init__(self, model, argv, parse, timeout, unset=()):
         self.model, self.argv, self.parse, self.timeout = model, argv, parse, timeout
+        self.names = {u for u in unset if not u.endswith("*")}
+        self.prefixes = SCRUBBED_PREFIXES + tuple(u[:-1] for u in unset if u.endswith("*"))
 
     def call(self, prompt):
         import subprocess
         import tempfile
-        env = {k: v for k, v in os.environ.items() if not k.startswith(SCRUBBED_PREFIXES)}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(self.prefixes) and k not in self.names}
         with tempfile.TemporaryDirectory(prefix="dialect-gate-") as cwd:
             try:
                 done = subprocess.run(self.argv, input=prompt, capture_output=True, text=True, timeout=self.timeout, cwd=cwd, env=env)
@@ -354,14 +382,16 @@ class CmdRunner:
             return failed(f"exit {done.returncode}")
         if self.parse == "claude-json":
             return parse_claude_json(done.stdout)
+        if self.parse == "codex-json":
+            return parse_codex_json(done.stdout)
         return Reply(done.stdout.strip(), None, None, None)
 
 
 class OpenAIRunner:
     """An OpenAI-compatible chat-completions server, for local models."""
 
-    def __init__(self, model, base_url, key_env, timeout):
-        self.model, self.base_url, self.key_env, self.timeout = model, base_url.rstrip("/"), key_env, timeout
+    def __init__(self, model, base_url, key_env, timeout, max_tokens=None):
+        self.model, self.base_url, self.key_env, self.timeout, self.max_tokens = model, base_url.rstrip("/"), key_env, timeout, max_tokens
 
     def call(self, prompt):
         import socket
@@ -373,7 +403,10 @@ class OpenAIRunner:
             if not key:
                 return failed("key variable unset")
             headers["Authorization"] = f"Bearer {key}"
-        body = json.dumps({"model": self.model, "messages": [{"role": "user", "content": prompt}], "temperature": 0}).encode()
+        body = {"model": self.model, "messages": [{"role": "user", "content": prompt}], "temperature": 0}
+        if self.max_tokens:
+            body["max_tokens"] = self.max_tokens
+        body = json.dumps(body).encode()
         request = urllib.request.Request(self.base_url + "/chat/completions", data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
@@ -440,7 +473,10 @@ def make_runner(rid, entry):
             raise bad("its argv is not a list of strings")
         if parse not in PARSES:
             raise bad(f"its parse is {parse!r}; the parses are {', '.join(PARSES)}")
-        return CmdRunner(model, argv, parse, timeout)
+        unset = entry.get("unset", [])
+        if not isinstance(unset, list) or not all(isinstance(u, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\*?", u) for u in unset):
+            raise bad("its unset is not a list of variable names, each with at most a trailing *")
+        return CmdRunner(model, argv, parse, timeout, unset)
     import urllib.parse
     url = entry.get("base_url")
     parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
@@ -452,7 +488,10 @@ def make_runner(rid, entry):
     key_env = entry.get("key_env")
     if key_env is not None and (not isinstance(key_env, str) or not key_env):
         raise bad("its key_env is not a variable's name")
-    return OpenAIRunner(model, url, key_env, timeout)
+    max_tokens = entry.get("max_tokens")
+    if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0):
+        raise bad("its max_tokens is not a whole number above zero")
+    return OpenAIRunner(model, url, key_env, timeout, max_tokens)
 
 
 def make_runners(entries):
@@ -537,13 +576,14 @@ def read_prompt(dialect, body, probes):
         if p.options:
             lines.append(f"{p.id}. {p.question} Options: " + "; ".join(f"{k} = {text}" for k, text in p.options) + ". Answer with one option key.")
         else:
-            lines.append(f"{p.id}. {p.question} Answer with the exact text from the mail.")
+            lines.append(f"{p.id}. {p.question} Answer with that one identifier or value alone, copied exactly.")
     about = f" It is written in the dialect {dialect.name}, which is described first." if dialect.text else ""
     document = f"=== dialect {dialect.name} ===\n{dialect.text}\n" if dialect.text else ""
     return (f"You are an AI agent, and the mail below reached you from another AI agent.{about} Answer the questions about it.\n\n"
             f"{document}=== mail ===\n{body}\n=== questions ===\n" + "\n".join(lines) + "\n=== answer format ===\n"
             "Reply with one JSON object and nothing else: {\"answers\": {\"p1\": \"...\", \"p2\": \"...\"}}, with one entry for every question. "
-            "For a question with options, the value is one option key. For any other question, the value is the exact text from the mail.\n")
+            "For a question with options, the value is one option key. For any other question, the value is the one identifier or value asked for, "
+            "copied exactly from the mail, with no other words around it.\n")
 
 
 def parse_answers(text):
@@ -1176,6 +1216,34 @@ def test_runners():
         with environment(FIXTURE=json.dumps({"type": "result", "is_error": True, "result": "Credit balance is too low"})):
             got = r["a"].call("p")
         ok(got.error == "cli error" and got.text == "", "cmd: a claude-json result marked is_error is an error, not an answer")
+        # The shape `claude -p --output-format json` printed on hera on 2026-11-10 (Claude Code 2.1.322): an array of events, the result event last.
+        events = [{"type": "system", "subtype": "init", "model": "m"}, {"type": "assistant", "message": {}}, {"type": "rate_limit_event"}, json.loads(CLAUDE_JSON_FIXTURE)]
+        with environment(FIXTURE=json.dumps(events)):
+            got = r["a"].call("p")
+        ok(got == Reply("the answer", 143, 5, None), f"cmd: claude-json reads the result event out of the CLI's array of events (got {got!r})")
+        with environment(FIXTURE=json.dumps(events[:3])):
+            got = r["a"].call("p")
+        ok(got.error == "bad output", "cmd: claude-json output with no result event is an error")
+        with environment(DIALECT_GATE_DROP="1", DIALECT_GATE_PRE_A="1", DIALECT_GATE_PRE_B="1", DIALECT_GATE_KEEP="kept"):
+            got = make_runners({"a": dict(good, argv=["env"], unset=["DIALECT_GATE_DROP", "DIALECT_GATE_PRE_*"])})["a"].call("p")
+        ok("DIALECT_GATE_KEEP=kept" in got.text and "DIALECT_GATE_DROP" not in got.text and "DIALECT_GATE_PRE_" not in got.text,
+           "cmd: an entry's unset list removes the variables it names, a trailing * meaning every variable with that prefix")
+        ok(refused(make_runners, {"a": dict(good, unset="CLAUDECODE")}) is not None and refused(make_runners, {"a": dict(good, unset=["A*B"])}) is not None,
+           "cmd: an unset that is not a list of names, each with at most a trailing *, is refused")
+        # The lines `codex exec --json` printed on hera on 2026-11-10 (codex-cli 0.167.0), ids shortened.
+        codex = ['{"type":"thread.started","thread_id":"t"}', '{"type":"turn.started"}',
+                 '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"the answer"}}',
+                 '{"type":"turn.completed","usage":{"input_tokens":24488,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}']
+        cx = make_runners({"a": dict(good, argv=["sh", "-c", "cat >/dev/null; printf '%s' \"$FIXTURE\""], parse="codex-json")})["a"]
+        with environment(FIXTURE="\n".join(codex)):
+            got = cx.call("p")
+        ok(got == Reply("the answer", 24488, 5, None), f"cmd: codex-json takes the last agent message and the turn's usage (got {got!r})")
+        with environment(FIXTURE="\n".join(codex[:2] + ['{"type":"turn.failed","error":{"message":"usage limit"}}'])):
+            got = cx.call("p")
+        ok(got.error == "cli error" and got.text == "", "cmd: a codex-json turn that failed is an error, not an answer")
+        with environment(FIXTURE="\n".join(codex[:2] + codex[3:])):
+            got = cx.call("p")
+        ok(got.error == "bad output", "cmd: codex-json output with no agent message is an error")
         with environment(FIXTURE="Please log in"):
             got = r["a"].call("p")
         ok(got.error == "bad output" and got.text == "", "cmd: claude-json output that is not the CLI's JSON is an error")
@@ -1195,6 +1263,11 @@ def test_runners():
             ok(headers.get("Authorization") == f"Bearer {secret}", "openai: a runner with key_env sends its key")
             bare.call("x")
             ok("Authorization" not in server.seen[1][1], "openai: a runner without key_env sends no Authorization header")
+            make_runners({"c": dict(web, base_url=base, max_tokens=4000)})["c"].call("x")
+            ok(server.seen[2][2].get("max_tokens") == 4000 and "max_tokens" not in server.seen[1][2], "openai: max_tokens is sent when the entry sets it, and only then")
+            del server.seen[2]
+            ok(refused(make_runners, {"c": dict(web, base_url=base, max_tokens=0)}) is not None and refused(make_runners, {"c": dict(web, base_url=base, max_tokens="9")}) is not None,
+               "openai: a max_tokens that is not a whole number above zero is refused")
             again = cached_call(cache, "k", keyed, "say hello")
             ok(again == got and len(server.seen) == 2, "cache: a second call with the same prompt is answered from the cache")
             ok(CallCache(cache_path).get("k", keyed, "say hello") == got, "cache: a new cache object reads what the first wrote")

@@ -31,8 +31,26 @@ Runners are in `~/.config/dialect-gate/runners.json`, one entry per model:
 ```
 
 - `openai` is an OpenAI-compatible server for a local model. `key_env` names an environment variable that holds its key, when it needs one.
-- `cmd` is a command that takes the prompt on standard input and prints the answer: a subscription's own client. It runs in an empty directory, without the agent-deck, agent-mail and Claude job variables. `parse` is `text` (no token counts) or `claude-json`.
+- `cmd` is a command that takes the prompt on standard input and prints the answer: a subscription's own client. It runs in an empty directory, without the agent-deck, agent-mail and Claude job variables, and without the variables its `unset` list names (a trailing `*` takes every variable with that prefix). A client started from inside a session must not inherit that session's identity. `parse` is `text` (no token counts), `claude-json` (the events of `claude -p --output-format json`) or `codex-json` (the lines of `codex exec --json`).
+- `timeout` is in seconds (600 by default). An `openai` entry may set `max_tokens`.
 - Every entry must say `"metered": false`, and a base URL at `api.openai.com`, `api.anthropic.com` or `openrouter.ai` is refused. The gate makes no metered API call.
+
+The entries used on hera for the pilot, observed with Claude Code 2.1.322 and codex-cli 0.167.0 on 2026-11-10:
+
+```json
+{"claude": {"kind": "cmd", "model": "claude-fable-5-2", "parse": "claude-json", "metered": false, "timeout": 300,
+            "argv": ["claude", "-p", "--output-format", "json", "--no-session-persistence", "--tools", "",
+                     "--system-prompt", "Follow the user's instructions exactly.", "--model", "fable", "--effort", "medium"],
+            "unset": ["CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID",
+                      "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_CHILD_SESSION",
+                      "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_TMPDIR",
+                      "CLAUDE_CODE_SUBAGENT_MODEL"]},
+ "codex":  {"kind": "cmd", "model": "gpt-5.6-sol", "parse": "codex-json", "metered": false, "timeout": 300,
+            "argv": ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "--json", "-"],
+            "unset": ["CLAUDE*"]}}
+```
+
+A headless Claude call reads about 7,700 input tokens of its own before the prompt, and a Codex call about 24,500; both are the same for a rewrite and for plain text, so they cancel in the comparison. Do not use `claude --bare`: it signs in with an API key only, which is a metered call.
 
 ```sh
 dialect-gate run --dialect dialects/dense-1.md --sender claude --reader qwen --out ~/.cache/dialect-gate/pilot
