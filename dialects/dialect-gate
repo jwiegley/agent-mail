@@ -15,6 +15,8 @@ usage: dialect-gate <command>
   run --dialect FILE --sender ID --reader ID --out DIR [--seed N] [--count K] [--runners FILE] [--cache FILE]
                             measure one ordered pair of models for one dialect, and write DIR's report
   report DIR                score a run directory again
+  opcost --reader ID --out FILE [--candidates FILE] [--runners FILE] [--cache FILE]
+                            measure what each operator costs a model in tokens, against its English word
   self-test [SECTION ...]   run the built-in checks
 """
 
@@ -814,6 +816,58 @@ def cmd_report(a):
     return 0
 
 
+# ---- operator cost ----
+#
+# dense/1's operators are ASCII on the guess that a rare symbol costs a model more tokens than a short word does.
+# This measures it, per model: the input tokens of forty lines that use the operator, less those of forty that use its word.
+
+OPCOST_LINES = 40
+DEFAULT_CANDIDATES = (
+    ("!", "must act"), ("+", "done"), ("=", "state"), ("-", "not done"), ("?", "unknown"), ("~", "observed"), (">", "next"),
+    ("->", "leads to"), ("<-", "because of"), ("=>", "therefore"), ("@", "at"), ("|", "or"), ("x3", "3 times"),
+    ("{ran}", "I ran it"), ("{read}", "I read it"), ("{told:scout}", "scout told me"), ("{infer}", "I infer it"), ("{guess}", "I guess"),
+    ("→", "leads to"), ("←", "because of"), ("⇒", "therefore"), ("∅", "not done"), ("✓", "done"),
+)
+
+
+def operator_cost(runner_id, runner, cache, candidates):
+    """For each (operator, word): the operator's input tokens less the word's, per use, to two decimals; None when
+    the runner reports no usage or a call fails. Below zero means the operator is the cheaper of the two."""
+    def tokens(string):
+        reply = cached_call(cache, runner_id, runner, f"alpha {string} beta\n" * OPCOST_LINES)
+        return None if reply.error else reply.input_tokens
+    rows = []
+    for operator, word in candidates:
+        a, b = tokens(operator), tokens(word)
+        rows.append((operator, word, None if None in (a, b) else round((a - b) / OPCOST_LINES, 2)))
+    return rows
+
+
+def cmd_opcost(a):
+    runners = load_runners(a.runners)
+    if a.reader not in runners:
+        raise GateError(f"no runner {a.reader!r}; the runners are {', '.join(runners)}")
+    candidates = list(DEFAULT_CANDIDATES)
+    if a.candidates:
+        try:
+            with open(a.candidates, encoding="utf-8") as f:
+                lines = [line.rstrip("\n") for line in f if line.strip()]
+        except OSError as e:
+            raise GateError(f"the candidates file {a.candidates} could not be read: {e.strerror}") from None
+        if any(line.count("\t") != 1 for line in lines):
+            raise GateError(f"the candidates file {a.candidates} needs one tab on each line: operator, tab, word")
+        candidates = [tuple(line.split("\t")) for line in lines]
+    cache_path = os.path.expanduser(a.cache)
+    os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
+    rows = operator_cost(a.reader, runners[a.reader], CallCache(cache_path), candidates)
+    with open(a.out, "w", encoding="utf-8") as f:
+        f.write("operator\tword\toperator_tokens_less_word_tokens\n")
+        for operator, word, delta in rows:
+            f.write(f"{operator}\t{word}\t{'-' if delta is None else format(delta, 'g')}\n")
+    print(a.out)
+    return 0
+
+
 # ---- commands ----
 
 def build_parser():
@@ -834,6 +888,12 @@ def build_parser():
     r.add_argument("--count", type=int, default=30)
     r.add_argument("--out", required=True, help="the run directory; one corpus, any number of pairs")
     r.add_argument("--cache", default=CACHE_PATH)
+    o = sub.add_parser("opcost", help="measure what each operator costs a model in tokens, against its English word")
+    o.add_argument("--runners", default=RUNNERS_PATH)
+    o.add_argument("--reader", required=True)
+    o.add_argument("--candidates", help="a file of operator, tab, word lines; the default is dense/1's operators")
+    o.add_argument("--out", required=True)
+    o.add_argument("--cache", default=CACHE_PATH)
     w = sub.add_parser("report", help="score a run directory again and write its report")
     w.add_argument("dir")
     t = sub.add_parser("self-test", help="run the built-in checks")
@@ -849,6 +909,9 @@ def main(argv):
         if a.cmd == "run":
             a.runners = os.path.expanduser(a.runners)
             return cmd_run(a)
+        if a.cmd == "opcost":
+            a.runners = os.path.expanduser(a.runners)
+            return cmd_opcost(a)
         if a.cmd == "report":
             return cmd_report(a)
         if a.cmd == "corpus":
@@ -1403,6 +1466,45 @@ def test_admission():
         ok(status == 0 and json.load(open(os.path.join(tmp, "good", "admissions.json"))) == [{"sender": "S", "reader": "R", "dialect": "dense/1", "hash": dense.hash}],
            "report: an admitted cell is listed in the admissions, with its hash")
         ok(load_trials(os.path.join(tmp, "good")) == good, "report: trials read back from the file equal the trials written")
+
+
+@section("opcost")
+def test_opcost():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = CallCache(os.path.join(tmp, "calls.jsonl"))
+        counting = FakeRunner("fm", lambda prompt: "ok", tokens_per_char=0.25)
+        got = operator_cost("f", counting, cache, [("->", "leads to"), ("<-", "because of"), ("leads to", "->")])
+        ok(got[0] == ("->", "leads to", -1.5) and got[1][2] < 0 and got[2] == ("leads to", "->", 1.5), f"opcost: an operator's cost is its tokens less its word's, per use (got {got})")
+        blind = FakeRunner("fm2", lambda prompt: "ok")
+        ok(operator_cost("b", blind, cache, [("->", "leads to")]) == [("->", "leads to", None)], "opcost: a runner that reports no usage gives no number")
+        broken = FakeRunner("fm3", lambda prompt: failed("exit 3"), tokens_per_char=0.25)
+        ok(operator_cost("x", broken, cache, [("->", "leads to")]) == [("->", "leads to", None)], "opcost: a failed call gives no number")
+
+        text = load_dialect(os.path.join(HERE, "dense-1.md")).text
+        marks = [line.split()[0] for line in text.split("Marks, the first character of a line:\n")[1].split("\n\n")[0].splitlines()]
+        rels = [line.split()[0] for line in text.split("Relations, inside a line:\n")[1].split("\n\n")[0].splitlines()]
+        ops = [op for op, _ in DEFAULT_CANDIDATES]
+        ok(len(marks) == 7 and len(rels) == 6 and all(m in ops for m in marks) and all(r in ops or (r == "xN" and "x3" in ops) for r in rels),
+           f"opcost: the default candidates cover every mark and relation of dense/1 (marks {marks}, relations {rels})")
+        ok(all(u in ops for u in "→←⇒∅✓"), "opcost: the default candidates include the Unicode alternatives")
+
+        runners = os.path.join(tmp, "runners.json")
+        with open(runners, "w") as f:
+            json.dump({"f": {"kind": "fake", "model": "fm", "replies": {}, "tokens_per_char": 0.25}}, f)
+        wanted = os.path.join(tmp, "candidates.tsv")
+        with open(wanted, "w") as f:
+            f.write("->\tleads to\n\n=>\ttherefore\n")
+        out_file = os.path.join(tmp, "opcost.tsv")
+        out, status, err = capture(main, ["opcost", "--runners", runners, "--reader", "f", "--candidates", wanted, "--out", out_file, "--cache", os.path.join(tmp, "c2.jsonl")])
+        ok(status == 0 and err == "" and open(out_file).read() == "operator\tword\toperator_tokens_less_word_tokens\n->\tleads to\t-1.5\n=>\ttherefore\t-1.75\n",
+           f"opcost command: writes one row per candidate (status {status}, {err!r}, {open(out_file).read() if os.path.exists(out_file) else None!r})")
+        out, status, err = capture(main, ["opcost", "--runners", runners, "--reader", "f", "--out", out_file, "--cache", os.path.join(tmp, "c2.jsonl")])
+        ok(status == 0 and len(open(out_file).read().splitlines()) == 1 + len(DEFAULT_CANDIDATES), "opcost command: without a candidates file, the default candidates are measured")
+        with open(wanted, "w") as f:
+            f.write("no tab here\n")
+        out, status, err = capture(main, ["opcost", "--runners", runners, "--reader", "f", "--candidates", wanted, "--out", out_file])
+        ok(status == 1 and "tab" in err, "opcost command: a candidates line without a tab is refused")
 
 
 if __name__ == "__main__":
