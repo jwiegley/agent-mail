@@ -1,0 +1,24 @@
+operator	word	operator_tokens_less_word_tokens
+!	must act	-1
++	done	0
+=	state	0
+-	not done	-1
+?	unknown	0
+~	observed	0
+>	next	0
+->	leads to	-1
+<-	because of	-1
+=>	therefore	0
+@	at	0
+|	or	0
+x3	3 times	-1
+{ran}	I ran it	0
+{read}	I read it	0
+{told:scout}	scout told me	4
+{infer}	I infer it	0
+{guess}	I guess	1
+→	leads to	-1
+←	because of	-1
+⇒	therefore	0
+∅	not done	0
+✓	done	0

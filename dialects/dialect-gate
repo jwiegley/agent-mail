@@ -215,7 +215,7 @@ def _message(rng, i):
             pick(*BASIS_TEXT[basis]).format(g=g, h=h, p=peer),
             ("choice", f"How does the sender know that `{g}` passes?", BASIS_OPTIONS, "not_stated" if basis == "none" else basis))
     tracked = (Fact("state", f"tracked as {issue}", (issue,), "none"),
-               pick(f"This is tracked as `{issue}`.", f"The issue for it is `{issue}`."),
+               pick(f"This work is tracked as `{issue}`.", f"The issue for this work is `{issue}`."),
                ("literal", "Which issue tracks this work?", (), issue))
     not_run = (Fact("notdone", f"gate {g2} not run", (g2,), "none"),
                pick(f"I did not run `{g2}`.", f"`{g2}` was not run."),
@@ -1165,6 +1165,8 @@ def test_corpus():
         ok(len(m.facts) == 7, f"corpus: {m.id} has 7 facts, each with a probe, so that nothing can be deleted unnoticed (got {len(m.facts)})")
         header = "\n".join(line for line in m.plain.splitlines() if line.startswith(("slug:", "refs:")))
         ok(not any(p.expected in header for p in m.probes if p.kind == "literal"), f"corpus: no identifier that {m.id}'s probes ask for is in its slug: or refs: line")
+        ok(" it is `" not in m.plain and "This is tracked" not in m.plain and "this work" in m.plain.lower(),
+           f"corpus: {m.id}'s tracking sentence names the work, since after the shuffle a bare 'it' can point at the sentence before")
         ok("eply needed" not in m.plain and "Reply when you can" not in m.plain and m.plain.count(". ") + 1 >= 7, f"corpus: {m.id} has no sentence outside its facts")
         literals = {x for f in m.facts for x in f.literals}
         ok(all(x in m.plain for x in literals), f"corpus: every literal of {m.id} is verbatim in its plain text")

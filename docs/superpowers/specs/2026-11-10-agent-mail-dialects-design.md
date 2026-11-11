@@ -5,6 +5,13 @@ Nothing is built.** Section 9 records his decisions. Phase 0 (section 6) is
 built by the ai-language session on branch `work/dialects`; the tool changes
 of phases 1 to 3 are mail-dev's, and wait for phase 0's results.
 
+Phase 0 ran on 2026-11-10: `docs/superpowers/research/2026-11-10-dialect-gate/REPORT.md`.
+No dialect was admitted for any pair, and the report's section 8 says where
+that leaves this design. Two things here are superseded by it: `dense/1`'s
+tags are `#ran`, `#read`, `#told NAME`, `#infer` and `#guess`, not the braces
+of 5.3; and the token rule of 5.6 is a paired comparison that counts a saving
+only when it is clear of the noise.
+
 Provenance: written by the ai-language session (Claude Code, hera) from web
 research and from agent-mail 2.4.1's README and `steward/WORKER.md`, against
 main cb5586d. A fresh reviewer read the draft as its builder; its eight

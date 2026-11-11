@@ -1,0 +1,26 @@
+operator	word	operator_tokens_less_word_tokens
+{told:scout}	scout told me	4
+[told scout]	scout told me	2
+(told scout)	scout told me	2
+{told scout}	scout told me	2
+#told:scout	scout told me	3
+told:scout	scout told me	1
+{guess}	I guess	1
+[guess]	I guess	1
+(guess)	I guess	1
+#guess	I guess	0
+{ran}	I ran it	0
+[ran]	I ran it	0
+(ran)	I ran it	0
+#ran	I ran it	-1
+{infer}	I infer it	0
+[infer]	I infer it	0
+(infer)	I infer it	0
+{read}	I read it	0
+[read]	I read it	0
+(read)	I read it	0
+#told scout	scout told me	1
+#told=scout	scout told me	2
+#told-scout	scout told me	2
+#read	I read it	-1
+#infer	I infer it	-1
