@@ -57,7 +57,7 @@ dialect-gate run --dialect dialects/dense-1.md --sender claude --reader qwen --o
 dialect-gate report ~/.cache/dialect-gate/pilot
 ```
 
-A run directory holds one corpus (`--seed`, `--count`; 30 messages is 240 probes) and any number of pairs. Finished calls are kept in `~/.cache/dialect-gate/calls.jsonl`, so a run that was interrupted repeats none of them when started again. Run local models one at a time.
+A run directory holds one corpus (`--seed`, `--count`; 30 messages is 240 probes) and any number of pairs. Finished calls are kept in `~/.cache/dialect-gate/calls.jsonl`, so a run that was interrupted repeats none of them when started again. Run local models one at a time. Five failed calls in a row to one runner stop the run and record nothing of it: a server that is down is not sent the rest of the corpus.
 
 ## Reading the report
 

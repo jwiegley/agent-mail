@@ -419,8 +419,11 @@ class OpenAIRunner:
             return failed("timeout" if isinstance(getattr(e, "reason", None), (socket.timeout, TimeoutError)) else "unreachable")
         try:
             data = json.loads(raw)
-            text = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            text = choice["message"]["content"]
             usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            if text is None and choice.get("finish_reason") == "length":
+                return failed("cut at max_tokens")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             return failed("bad response")
         if not isinstance(text, str):
@@ -612,9 +615,31 @@ def grade(probe, answer):
     return _bare(answer) == probe.expected
 
 
-def _read(cache, reader_id, reader, dialect, body, message, role, pair, flags=(), sender_tokens_out=None):
+MAX_FAILURES_IN_A_ROW = 5
+
+
+class Caller:
+    """The calls of one run. Five failed calls in a row to one runner end the run: a server that is down, or a client
+    that is signed out, is not sent the rest of the corpus. Finished calls stay in the cache, so the run can be started again."""
+
+    def __init__(self, cache, runners):
+        self.cache, self.runners, self.failures = cache, runners, collections.Counter()
+
+    def __call__(self, runner_id, prompt):
+        reply = cached_call(self.cache, runner_id, self.runners[runner_id], prompt)
+        if reply.error is None:
+            self.failures[runner_id] = 0
+            return reply
+        self.failures[runner_id] += 1
+        if self.failures[runner_id] >= MAX_FAILURES_IN_A_ROW:
+            raise GateError(f"runner {runner_id!r} failed {MAX_FAILURES_IN_A_ROW} calls in a row (the last: {reply.error}); the run is stopped, "
+                            "and nothing of it is recorded. Finished calls are kept, so run it again once the runner answers")
+        return reply
+
+
+def _read(call, reader_id, dialect, body, message, role, pair, flags=(), sender_tokens_out=None):
     """One reader call about BODY with MESSAGE's probes, as a trial."""
-    reply = cached_call(cache, reader_id, reader, read_prompt(dialect, body, message.probes))
+    reply = call(reader_id, read_prompt(dialect, body, message.probes))
     if reply.error:
         return Trial(message.id, *pair, role, body, flags, None, {}, None, None, sender_tokens_out, reply.error)
     answers = parse_answers(reply.text)
@@ -631,7 +656,8 @@ def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
             raise GateError(f"no runner {rid!r}; the runners are {', '.join(runners)}")
     sender, reader = runners[sender_id], runners[reader_id]
     pair = (dialect.name, sender.model, reader.model)
-    rewrites = [cached_call(cache, sender_id, sender, rewrite_prompt(dialect, m)) for m in corpus]
+    call = Caller(cache, runners)
+    rewrites = [call(sender_id, rewrite_prompt(dialect, m)) for m in corpus]
     bodies = [None if r.error else sanitize(r.text) for r in rewrites]
     trials = []
     for i, m in enumerate(corpus):
@@ -643,13 +669,13 @@ def run_pair(corpus, dialect, sender_id, reader_id, runners, cache):
         else:
             flags = (("not_rewritten",) if body.split() == m.plain.split() else ()) + \
                     (("literal_dropped",) if any(x not in body for f in m.facts for x in f.literals) else ())
-            trials.append(_read(cache, reader_id, reader, dialect, body, m, "real", pair, flags, reply.output_tokens))
-        trials.append(_read(cache, reader_id, reader, PLAIN, m.plain, m, "plain", pair))
+            trials.append(_read(call, reader_id, dialect, body, m, "real", pair, flags, reply.output_tokens))
+        trials.append(_read(call, reader_id, PLAIN, m.plain, m, "plain", pair))
         nxt = bodies[(i + 1) % len(corpus)]
         if len(corpus) > 1 and nxt is not None and nxt.strip():
-            trials.append(_read(cache, reader_id, reader, dialect, nxt, m, "other", pair))
+            trials.append(_read(call, reader_id, dialect, nxt, m, "other", pair))
     if corpus:
-        trials.append(_read(cache, reader_id, reader, dialect, corpus[0].plain, corpus[0], "doc", pair))
+        trials.append(_read(call, reader_id, dialect, corpus[0].plain, corpus[0], "doc", pair))
     return trials
 
 
@@ -1283,6 +1309,10 @@ def test_runners():
             ok(got == Reply("", None, None, "http 500"), f"openai: an HTTP error is an error that carries no body text (got {got!r})")
             cached_call(cache, "f", failing, "boom")
             ok(len(server.seen) == 2, "cache: a reply with an error is not cached, so the call is made again")
+        cut = {"choices": [{"message": {"content": None}, "finish_reason": "length"}], "usage": {"prompt_tokens": 9, "completion_tokens": 6000}}
+        with chat_server([(200, cut)]) as (base, server):
+            ok(make_runners({"b": dict(web, base_url=base)})["b"].call("x") == Reply("", None, None, "cut at max_tokens"),
+               "openai: a reply cut off before any answer, as when thinking uses the whole of max_tokens, is the error cut at max_tokens")
         with chat_server([(200, b"not json")]) as (base, server):
             ok(make_runners({"b": dict(web, base_url=base)})["b"].call("x").error == "bad response", "openai: a body that is not the expected JSON is the error bad response")
         ok(make_runners({"b": dict(web, base_url="http://127.0.0.1:9/v1", timeout=2)})["b"].call("x").error == "unreachable", "openai: a server that does not answer is the error unreachable")
@@ -1413,11 +1443,25 @@ def test_roundtrip():
     run(lambda m: "X\x1b[2J‮\n" + m.plain, oracle(corpus, seen=seen))
     ok(seen and not any("\x1b" in p or "‮" in p for p in seen) and any("X�\n" in p for p in seen), "round trip: the reader sees a rewrite as receive prints it, sanitized")
 
-    trials, _ = run(lambda m: "X\n" + m.plain, lambda prompt: failed("exit 3"))
-    ok(all(t.error == "exit 3" and t.correct == {} for t in trials), "round trip: a reader's failed call is a trial with an error and no answers")
-    trials, runners = run(lambda m: failed("timeout"), oracle(corpus))
-    ok(all(t.error == "sender: timeout" and t.correct == {} for t in by_role(trials, "real")) and not by_role(trials, "other") and len(by_role(trials, "plain")) == 6,
-       "round trip: a sender's failed call is a real trial with an error; the plain trials still run")
+    turn = [0]
+    good_reader = oracle(corpus)
+
+    def flaky(prompt):
+        turn[0] += 1
+        return failed("exit 3") if turn[0] % 2 else good_reader(prompt)
+    trials, _ = run(lambda m: "X\n" + m.plain, flaky)
+    broken = [t for t in trials if t.error]
+    ok(len(broken) == 10 and all(t.error == "exit 3" and t.correct == {} and t.answers is None for t in broken), f"round trip: a reader's failed call is a trial with an error and no answers (got {len(broken)})")
+    odd = {m.id for m in corpus[::2]}
+    trials, runners = run(lambda m: failed("timeout") if m.id in odd else "X\n" + m.plain, oracle(corpus))
+    real = by_role(trials, "real")
+    ok([t.error for t in real] == ["sender: timeout", None] * 3 and all(t.correct == {} for t in real[::2]) and len(by_role(trials, "plain")) == 6 and len(by_role(trials, "other")) == 3,
+       "round trip: a sender's failed call is a real trial with an error; the plain trials still run, and no control reads a rewrite that does not exist")
+    dead = FakeRunner("reader-model", lambda prompt: failed("unreachable"))
+    with tempfile.TemporaryDirectory() as tmp:
+        why = refused(run_pair, corpus, dense, "s", "r", {"s": FakeRunner("sender-model", sender_of(lambda m: "X\n" + m.plain)), "r": dead}, CallCache(os.path.join(tmp, "c.jsonl")))
+    ok(why is not None and "'r'" in why and "5" in why and "unreachable" in why and dead.calls == 5,
+       f"round trip: five failed calls in a row to one runner stop the run, instead of sending the rest to a server that is down (got {why!r}, {dead.calls} calls)")
 
     with tempfile.TemporaryDirectory() as tmp:
         cache = CallCache(os.path.join(tmp, "calls.jsonl"))
