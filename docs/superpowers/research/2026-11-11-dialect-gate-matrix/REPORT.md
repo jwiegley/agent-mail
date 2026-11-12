@@ -19,7 +19,7 @@ Right answers of 240, then the reader's token saving a message (positive is fewe
 | Qwen to Claude | 236, -4.9 ± 20.9, 0.79: refused | 237, -40.4 ± 36.0, 0.77: refused |
 | Qwen to Qwen | 233, +6.4 ± 5.8, 0.79: refused | 231, +7.2 ± 3.7, 0.77: refused |
 
-- `matrix.json` has every field. The plain baseline is 236 to 238 of 240 for every reader, and guessing scores 4% to 7%.
+- `matrix.json` has every field, and `trials.jsonl` with `meta.json` is the run itself: every rewrite and every answer of the 1,920 trials, so `dialect-gate report` on this directory rebuilds the matrix. The plain baseline is 236 to 238 of 240 for every reader, and guessing scores 4% to 7%.
 - Fable 5.2 is "Claude" (`claude -p`, effort medium), gpt-5.6-sol is "Codex" (`codex exec`), Qwen3.8-27B runs on hera's oMLX.
 - Codex to Claude was run twice, the second time with every read fresh and timed; it gave the same verdicts and nearly the same numbers (`free/1`: +7.6 ± 5.0, then +8.1 ± 5.4). The second run is the one in the table.
 
