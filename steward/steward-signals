@@ -6565,7 +6565,8 @@ RECORD_ROWS = (
     "| `q` | the q-id, which is also the file's name |",
     "| `steward` | `<steward>` |",
     "| `channel` | `<channel>` |",
-    "| `opened` | the stamp of the turn that opened the question, never changed after |",
+    "| `opened` | the stamp of the turn that opened the question, taken just before that turn's closing call, so never earlier than `topic_since`, and "
+    "never changed after |",
     "| `line` | the question's line exactly as the pane shows it once this turn's final text is printed: its first form until the turn that first prints "
     "the 4-hour form, and the 4-hour form from that turn on |",
     "| `ask` | the `<text>` of this record's `line`, word for word |",
@@ -6747,6 +6748,7 @@ def test_question_record_failure_names_the_first_field_that_fails(d):
         ("a stamp that names no real time", [(("opened",), "20261340T250000Z")], "opened"),
         ("a stamp with a fraction", [(("opened",), "20261102T181000.000000Z")], "opened"),
         ("a stamp of fifteen characters", [(("opened",), "2026112T181000Z")], "opened"),
+        ("a stamp left as the command that would print it", [(("opened",), "$(date -u +%Y%m%dT%H%M%SZ)")], "opened"),
         ("a line without its mark", [(("line",), RECORD_GOOD["line"][:-1])], "line"),
         ("another question's line", [(("line",), RECORD_GOOD["line"].replace("ingest-3", "ingest-4"))], "line"),
         ("a line of 121 characters", long_line(98), "line"),
@@ -6834,10 +6836,15 @@ def test_question_record_failure_names_the_first_field_that_fails(d):
 # took it; a call that writes several records ends with the status of the last, so jq's error for an earlier one is a failure's sign too; and the call's
 # text holds no question mark, since the mark that ends the line is left off and jq puts it back, so that no row of the call can
 # be a question line for John's scanner, whatever rows it reads. The two paragraphs and the call's two command lines are pinned whole.
+# The branch's final review (2026-11-13, S-C): the here-document is quoted, so a date command written in it stays as typed and the record fails as
+# `opened` for the question's whole life. The paragraph says where a stamp of the turn comes from, a date call just before the closing call, whose
+# digits the steward writes out; a stamp taken then is never earlier than a topic_since that the same turn wrote, which the `opened` row says.
 RECORD_CALL_PARAGRAPH = ("The record's lines come last in the closing call, after its STATUS, steward-state.json and metrics lines, so that a record that "
                          "fails keeps none of those from being written. The call's text holds no question mark: leave the mark off the end of `line` in "
                          "what you write, and the call's `jq` puts it back, `[63] | implode` being the mark. Use no double quote and no backslash in any "
-                         "text of the record. For example:")
+                         "text of the record. The here-document is quoted, so the shell expands nothing in it, and a `date` command written there would "
+                         "stay as typed: write each stamp of this turn in its digits, as `date -u +%Y%m%dT%H%M%SZ` printed them in a Bash call just "
+                         "before the closing call. For example:")
 RECORD_CALL_LINES = ("mkdir -p <dir>/questions",
                      "jq -c '.line += ([63] | implode)' > <dir>/questions/.ingest-3.json.tmp <<'EOF' && mv <dir>/questions/.ingest-3.json.tmp "
                      "<dir>/questions/ingest-3.json")
@@ -7744,7 +7751,14 @@ def test_docs_checks_catch_each_pinned_regression(d):
         ("an ask that may keep the question's first words", "| `ask` | the `<text>` of this record's `line`, word for word |",
          "| `ask` | the question's `<text>` as you first asked it |", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
         ("options that may keep the first line's words", "the letters of this record's `line` from `A` in order, each with that line's own words for it",
-         "the question's letters from `A` in order, each with the words you first gave it", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"))
+         "the question's letters from `A` in order, each with the words you first gave it", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        # The final review of the phase 2D branch (2026-11-13), S-C: how a stamp of the turn reaches the record, since the quoted here-document
+        # expands nothing, and that `opened` is taken just before the closing call, never earlier than `topic_since`
+        ("a stamp left for the here-document to expand", " The here-document is quoted, so the shell expands nothing in it, and a `date` command written "
+         "there would stay as typed: write each stamp of this turn in its digits, as `date -u +%Y%m%dT%H%M%SZ` printed them in a Bash call just before "
+         "the closing call.", "", "docs: section 9 of CLAUDE.md puts the record's lines last"),
+        ("an opened that may fall before topic_since", ", taken just before that turn's closing call, so never earlier than `topic_since`, and never",
+         ", never", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"))
     for i, (what, old, new, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"regression-{i}", "CLAUDE.md", old, new))
         ok(old in good and any(f.startswith(failure) for f in failures), f"docs: docs_checks catches {what} (got {without_question_marks(repr(failures))})")

@@ -295,7 +295,7 @@ The record is one JSON object of exactly these seventeen keys, at most 16 KiB, a
 | `q` | the q-id, which is also the file's name |
 | `steward` | `<steward>` |
 | `channel` | `<channel>` |
-| `opened` | the stamp of the turn that opened the question, never changed after |
+| `opened` | the stamp of the turn that opened the question, taken just before that turn's closing call, so never earlier than `topic_since`, and never changed after |
 | `line` | the question's line exactly as the pane shows it once this turn's final text is printed: its first form until the turn that first prints the 4-hour form, and the 4-hour form from that turn on |
 | `ask` | the `<text>` of this record's `line`, word for word |
 | `options` | 2 to 4 objects, each exactly `{"letter", "text", "consequence"}`: the letters of this record's `line` from `A` in order, each with that line's own words for it and with what choosing it brings about, in one line of at most 300 characters, or `null` |
@@ -309,7 +309,7 @@ The record is one JSON object of exactly these seventeen keys, at most 16 KiB, a
 | `state` | `open`, or `closed` from the turn that closes the question |
 | `closed` | `null` while `state` is `open`, else exactly `{"at", "how", "letter", "decision"}`: the closing turn's stamp, then `john`, `default` or `drop`, then the letter of the option applied, or `null` for a drop and for a default that amounts to no option, then the `D-<n>` of the question's line in DECISIONS.md |
 
-The record's lines come last in the closing call, after its STATUS, steward-state.json and metrics lines, so that a record that fails keeps none of those from being written. The call's text holds no question mark: leave the mark off the end of `line` in what you write, and the call's `jq` puts it back, `[63] | implode` being the mark. Use no double quote and no backslash in any text of the record. For example:
+The record's lines come last in the closing call, after its STATUS, steward-state.json and metrics lines, so that a record that fails keeps none of those from being written. The call's text holds no question mark: leave the mark off the end of `line` in what you write, and the call's `jq` puts it back, `[63] | implode` being the mark. Use no double quote and no backslash in any text of the record. The here-document is quoted, so the shell expands nothing in it, and a `date` command written there would stay as typed: write each stamp of this turn in its digits, as `date -u +%Y%m%dT%H%M%SZ` printed them in a Bash call just before the closing call. For example:
 
 ```sh
 mkdir -p <dir>/questions
