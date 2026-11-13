@@ -5971,8 +5971,9 @@ START_REOPEN_SENTENCE = "Then remove `closed` from steward-state.json if a close
 # The cycle's review (Important 2) widened the reset: the default deadlines go too, since questions are numbered from 1 per topic, so a closed topic's
 # deadline under an id the new topic reuses would have section 4 apply that default, mail DEFAULT <q-id> and record it in the DECISIONS.md that step 4 keeps;
 # and the nudges and offers per worker go, for a clean slate. nag, last_summary_post and last_digest stay.
+# S4 of the agent inbox design (contracts C8.5) adds paused, so that a new topic never begins paused.
 START_RESET_SENTENCE = ("If steward-state.json holds `closed`, then before anything else set `next_q` to 1 and `relays_suspended` to false, and remove the "
-                        "nudges and offers per worker, the default deadlines, `note_reminder_post`, `last_summary_date` and `topic_since`, which were the "
+                        "nudges and offers per worker, the default deadlines, `paused`, `note_reminder_post`, `last_summary_date` and `topic_since`, which were the "
                         "closed topic's, but "
                         "keep `closed` until step 3 has written TOPIC.md, so that your channel stays the one John named.")  # section 3's opening, after START_NAMING_SENTENCE
 START_FILES_STEP = ("4. Create `LEDGER.md` from the template in section 11, and create or keep `DECISIONS.md`, `done.md`, `log/` and `metrics/`, which a closed "
@@ -6465,6 +6466,28 @@ def test_claude_md_states_its_text_version(d):
        "docs: section 11 of CLAUDE.md lists text_version among the keys of steward-state.json")
 
 
+# S4 of the agent inbox design (contracts C8.5): pause writes paused, the pause's UTC stamp, into steward-state.json, merged as every other key, and resume
+# removes it, so that the agent inbox's gateway shows the steward Paused while the key holds a stamp. A steward that comes back to a fresh context reads
+# the key with the rest of the file and stays paused while it is there. The row is pinned whole.
+PAUSE_ROW = ("| `pause`, `resume` | `pause`: post `STEWARD paused: mail each other directly`, and merge `paused`, the time of the pause as "
+             "`date -u +%Y%m%dT%H%M%SZ` prints it, into steward-state.json; `resume`: post `STEWARD resumed`, and remove `paused` from "
+             "steward-state.json. While steward-state.json holds `paused`, a fresh context included, keep filing but send no NUDGE or OFFER |")
+
+
+def test_claude_md_records_a_pause_in_its_state(d):
+    t = claude_md()
+    rows = [line for line in claude_section(t, 9).splitlines() if line.startswith("| `pause`")]
+    ok(rows == [PAUSE_ROW],
+       "docs: section 9 of CLAUDE.md has pause write paused, the pause's stamp, into steward-state.json, has resume remove it, and keeps a steward "
+       f"paused while the key is there, a fresh context included, as pinned (got {without_question_marks(repr(rows))})")
+    state = [s for s in sentences(t) if s.startswith("`steward-state.json` holds")]
+    ok(len(state) == 1 and "`relays_suspended`, `paused`, `closed`, " in state[0],
+       "docs: section 11 of CLAUDE.md lists paused among the keys of steward-state.json")
+    reset = [s for s in sentences(claude_section(t, 3)) if "`paused`" in s]
+    ok(reset == [START_RESET_SENTENCE],
+       "docs: section 3 of CLAUDE.md removes paused with the closed topic's other keys when a new topic starts, so that no topic begins paused")
+
+
 def test_shared_and_heartbeat(d):
     s = read(os.path.join(REPO, "steward", "SHARED.md")); h = read(os.path.join(REPO, "steward", "HEARTBEAT_RULES.md"))
     ok("own CLAUDE.md governs" in s and "auto-respond" in s and "never" in s.lower(), "docs: SHARED.md defers and forbids")
@@ -6752,6 +6775,7 @@ DOCS_CHECKS = (test_claude_md, test_claude_md_headings_are_in_order, test_claude
                test_claude_md_refuses_an_answer_to_a_closed_question,
                test_steward_text_gives_the_relay_label_as_pinned,
                test_claude_md_states_its_text_version,
+               test_claude_md_records_a_pause_in_its_state,
                test_shared_and_heartbeat,
                test_shared_and_heartbeat_forbid_what_spec_6_4_lists_and_grant_nothing, test_shared_and_heartbeat_hold_exactly_their_pinned_sentences,
                test_worker_md, test_worker_md_matches_what_claude_md_files_and_sends, test_worker_md_keeps_its_checks_and_safety_sentences_as_pinned,
@@ -7191,7 +7215,18 @@ def test_docs_checks_catch_each_pinned_regression(d):
          " Otherwise merge `text_version`, the number on this file's `Text version:` line as a JSON integer, into steward-state.json as section 11 says.",
          "", "docs: step 1 of section 13 of CLAUDE.md takes the channel from TOPIC.md's heading"),
         ("text_version left out of the state's keys", "`topic_since`, `text_version`, ", "`topic_since`, ",
-         "docs: section 11 of CLAUDE.md lists text_version"))
+         "docs: section 11 of CLAUDE.md lists text_version"),
+        # Phase 2D of the agent inbox (contracts C8.5), S4: pause writes paused into steward-state.json, resume removes it, a steward at a fresh
+        # context stays paused while the key is there, and a new topic never begins paused
+        ("a pause that writes nothing", ", and merge `paused`, the time of the pause as `date -u +%Y%m%dT%H%M%SZ` prints it, into steward-state.json", "",
+         "docs: section 9 of CLAUDE.md has pause write paused"),
+        ("a resume that leaves the key", ", and remove `paused` from steward-state.json", "", "docs: section 9 of CLAUDE.md has pause write paused"),
+        ("a pause forgotten at a fresh context", "holds `paused`, a fresh context included, keep filing", "holds `paused`, keep filing",
+         "docs: section 9 of CLAUDE.md has pause write paused"),
+        ("paused left out of the state's keys", "`relays_suspended`, `paused`, `closed`, ", "`relays_suspended`, `closed`, ",
+         "docs: section 11 of CLAUDE.md lists paused"),
+        ("a new topic that begins paused", "the default deadlines, `paused`, `note_reminder_post`", "the default deadlines, `note_reminder_post`",
+         "docs: section 3 of CLAUDE.md removes paused"))
     for i, (what, old, new, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"regression-{i}", "CLAUDE.md", old, new))
         ok(old in good and any(f.startswith(failure) for f in failures), f"docs: docs_checks catches {what} (got {without_question_marks(repr(failures))})")
