@@ -6496,14 +6496,19 @@ def test_claude_md_records_a_pause_in_its_state(d):
 # at the open, at the 4-hour line, at a stated change and at the close; it is never removed alone, and a question opened before the steward read this
 # text gets none: since a steward at a fresh context cannot tell when it first read the text, the rule it applies is that a question with no record
 # when its line changes or it closes gets none. The two paragraphs, the closing call's sentence and the row of the files are pinned whole.
-RECORD_PARAGRAPH = ("**The question record.** For each question you open, keep one record beside its Questions row, `<dir>/questions/<q-id>.json`, which "
+# The branch's final review (2026-11-13, S-A): the 4-hour form adds three words to a line that must keep its margin, so it often words the question or an
+# option more briefly, and the paragraph says that `ask` and each option's `text` then follow the line as that form words it: a record with the new line
+# and the old `ask` is one the gateway sets aside whole.
+RECORD_PARAGRAPH =("**The question record.** For each question you open, keep one record beside its Questions row, `<dir>/questions/<q-id>.json`, which "
                     "the agent inbox reads for what the line cannot hold. It says in your own words what the detail above the line says, never a peer's "
                     "subject or body. The line is still the page and the row is still what you act by: a record changes neither, nor the detail, the "
                     "grammar or the relays.")
 RECORD_WRITE_PARAGRAPH = ("Write the record whole to `questions/.<q-id>.json.tmp` and rename it over `questions/<q-id>.json`, in the closing Bash call that "
                           "writes STATUS (step 6 of section 4), so that a reader never meets half of one: in the turn that opens the question, in the turn "
                           "that changes its line to the 4-hour form, in a turn that changes anything else the record states, and in the turn that closes "
-                          "the question, by John's answer, a drop or its default, with `state` `closed` and `closed` filled. Never remove a record by "
+                          "the question, by John's answer, a drop or its default, with `state` `closed` and `closed` filled. In the 4-hour turn, `ask` "
+                          "and each option's `text` follow the line as the 4-hour form now words it, which is often more briefly than before, since that "
+                          "form adds its three words within the same margin. Never remove a record by "
                           "itself: section 3 removes them all when a new topic starts. A question that you opened before you first read this section has "
                           "no record and gets none. When a question's line changes or it closes and no record of it is there, write none for it.")
 CLOSING_CALL_SENTENCE = ("Then, in one Bash call after the ledger edits, write `STATUS`, merge your keys into `steward-state.json` with `last_turn` set to "
@@ -6548,8 +6553,10 @@ def test_the_new_topics_reset_clears_the_records_and_nothing_else(d):
 
 # The record's seventeen keys, as the contracts' C8.11 names and bounds them, each row of section 9's table pinned whole. What the table says beyond the
 # contract: protection follows the Questions row's cell, and a steward states time-sensitivity only when the worker that asked or John said so, since a
-# time-sensitive item breaks through John's Focus (the agent inbox design, 4.5).
-RECORD_KEYS = ("v", "q", "steward", "channel", "opened", "line", "ask", "options", "recommended", "default", "blocks", "protected", "time_sensitive",
+# time-sensitive item breaks through John's Focus (the agent inbox design, 4.5). The branch's final review (2026-11-13, S-A): the record is written in
+# the closing call, before the turn's final text prints the line, so `line` is the line as the pane shows it once that text is printed, the 4-hour form
+# from the turn that first prints it, and `ask` and the options' words are that `line`'s own.
+RECORD_KEYS =("v", "q", "steward", "channel", "opened", "line", "ask", "options", "recommended", "default", "blocks", "protected", "time_sensitive",
                "asked_by", "refs", "state", "closed")
 RECORD_INTRO = ("The record is one JSON object of exactly these seventeen keys, at most 16 KiB, and each of its texts is one line. A stamp is a time as "
                 "`date -u +%Y%m%dT%H%M%SZ` prints it.")
@@ -6559,10 +6566,11 @@ RECORD_ROWS = (
     "| `steward` | `<steward>` |",
     "| `channel` | `<channel>` |",
     "| `opened` | the stamp of the turn that opened the question, never changed after |",
-    "| `line` | the question's line exactly as you last printed it, the 4-hour form once you have printed that |",
-    "| `ask` | the line's `<text>`, word for word |",
-    "| `options` | 2 to 4 objects, each exactly `{\"letter\", \"text\", \"consequence\"}`: the line's letters from `A` in order, each with the line's own "
-    "words for it and with what choosing it brings about, in one line of at most 300 characters, or `null` |",
+    "| `line` | the question's line exactly as the pane shows it once this turn's final text is printed: its first form until the turn that first prints "
+    "the 4-hour form, and the 4-hour form from that turn on |",
+    "| `ask` | the `<text>` of this record's `line`, word for word |",
+    "| `options` | 2 to 4 objects, each exactly `{\"letter\", \"text\", \"consequence\"}`: the letters of this record's `line` from `A` in order, each with "
+    "that line's own words for it and with what choosing it brings about, in one line of at most 300 characters, or `null` |",
     "| `recommended` | the letter you recommend, or `null` when you recommend none |",
     "| `default` | exactly `{\"letter\", \"kind\", \"at\"}`, or `null` when the question has no default: `kind` is `hold`, `wait` or `skip`, `letter` the "
     "option that the default amounts to, or `null` when it amounts to none, and `at` the deadline as a stamp, or `null` |",
@@ -6684,12 +6692,16 @@ RECORD_GOOD = {"v": 1, "q": "ingest-3", "steward": "conductor-ingest-steward", "
                "refs": ["ingest_20261102T180200.120554Z_from-glm-5.2_0aa3b9d8"], "state": "open", "closed": None}
 RECORD_CLOSED = {"at": "20261102T204000Z", "how": "john", "letter": "A", "decision": "D-2"}
 DROP = object()  # in an edit of record_with, removes the key instead of setting it
+# The example's 4-hour line as section 9 allows it, in the edits of record_with: the first line's own words in the 4-hour form come to 85 characters, past
+# the margin, so the question and option A are worded more briefly, and `ask` and that option's `text` follow the line (the branch's final review, S-A).
+RECORD_STILL = [(("line",), "Q ingest-3 still open 4h: HF org for glm-5.3: A internal, B positron-ai?"), (("ask",), "HF org for glm-5.3"),
+                (("options", 0, "text"), "internal")]
 
 
-def record_with(edits):
-    """A deep copy of RECORD_GOOD with EDITS made in order: each is (path, value), the path a tuple of keys and indexes into the record, and the value
-    what to put there, or DROP to remove that key."""
-    record = json.loads(json.dumps(RECORD_GOOD))
+def record_with(edits, record=RECORD_GOOD):
+    """A deep copy of RECORD, the example's record unless one is given, with EDITS made in order: each is (path, value), the path a tuple of keys and
+    indexes into the record, and the value what to put there, or DROP to remove that key."""
+    record = json.loads(json.dumps(record))
     for path, value in edits:
         at = record
         for step in path[:-1]:
@@ -6707,7 +6719,9 @@ def test_question_record_failure_names_the_first_field_that_fails(d):
     third = {"letter": "C", "text": "neither", "consequence": None}
     vectors = (  # (what, the edits, the field that fails or None)
         ("the example's record", [], None),
-        ("its 4-hour line", [(("line",), "Q ingest-3 still open 4h: HF org for glm-5.3-fp8: A positron-internal, B positron-ai?")], None),
+        ("its 4-hour line, worded more briefly to keep the margin", RECORD_STILL, None),
+        ("a 4-hour line with the first line's ask", RECORD_STILL[:1] + RECORD_STILL[2:], "ask"),
+        ("a 4-hour line with the first line's words for an option", RECORD_STILL[:2], "options"),
         ("an ask with runs of spaces", [(("ask",), "HF  org for   glm-5.3-fp8")], None),
         ("a text that holds a colon and A", [(("line",), "Q ingest-3: pick: A or B: A x, B y?"), (("ask",), "pick: A or B"), (("options", 0, "text"), "x"),
                                              (("options", 1, "text"), "y")], None),
@@ -6784,6 +6798,11 @@ def test_question_record_failure_names_the_first_field_that_fails(d):
         ok(found == expected, f"docs: question_record_failure gives {expected} for {what} (got {found})")
     ok(RECORD_FAILURES == ("file", "json", "keys") + RECORD_KEYS and RECORD_MAX_BYTES == 16 * 1024,
        "docs: the names a failure can have are the contracts' fixed list, file, json, keys and the seventeen keys in the table's order, and the cap is 16 KiB")
+    limit = int(re.search(r"keep it under ([0-9]+)", QUESTION_LENGTH_SENTENCES[0])[1])
+    still, first = record_with(RECORD_STILL)["line"], RECORD_GOOD["line"].replace("Q ingest-3:", "Q ingest-3 still open 4h:")
+    ok(still.startswith("Q ingest-3 still open 4h: ") and len(still) < limit <= len(first),
+       f"docs: the example's 4-hour line is one that section 9 allows, under {limit} characters, which the first line's own words in the 4-hour form "
+       f"are not (got lengths {len(still)} and {len(first)})")
 
 
 # How the record is written (contracts C8.11; the coordinator's ruling 13 of phase 2D): its lines come last in the closing call, so that a record that
@@ -6833,12 +6852,15 @@ def test_claude_md_shows_a_record_call_that_holds_no_question_mark(d):
        "and holds no question mark on any line")
     ok(record is not None and record == RECORD_GOOD and record["line"] in question_line_examples(nine),
        "docs: the example's record is the one this helper checks, and its line, with the mark that jq puts back, is the section's own example line")
-    still = RECORD_GOOD["line"].replace("Q ingest-3:", "Q ingest-3 still open 4h:")
-    raws = [json.dumps(each).encode() for each in (record, dict(record or {}, state="closed", closed=RECORD_CLOSED), dict(record or {}, line=still))]
+    try:
+        still = record_with(RECORD_STILL, record)
+    except (KeyError, IndexError, TypeError):  # an example without the shape that the edits need, which the check above has named already
+        still = None
+    raws =[json.dumps(each).encode() for each in (record, dict(record or {}, state="closed", closed=RECORD_CLOSED), still)]
     found = [question_record_failure(raw, "ingest-3", "conductor-ingest-steward") for raw in raws]
     ok(found == [None, None, None] and json.dumps(RECORD_CLOSED) in RECORD_FAILS_PARAGRAPH,
        "docs: the example's record validates under the contracts' C8.11 as written, as closed by the text's own closed object, and with its 4-hour "
-       f"line (got {found})")
+       f"line as section 9 allows it, worded more briefly, its ask and its option's words following it (got {found})")
 
 
 def test_a_record_written_as_the_text_says_validates_in_a_conductor_directory(d):
@@ -7649,7 +7671,7 @@ def test_docs_checks_catch_each_pinned_regression(d):
         ("a new topic that keeps the closed topic's records", ", and every file under `questions/` (`find <dir>/questions -type f -delete`, when the directory "
          "is there), since the new topic numbers its questions from 1 again", "", "docs: section 3 of CLAUDE.md removes every file under questions/"),
         # Phase 2D of the agent inbox (contracts C8.11), S1: the record's seventeen keys, each row of section 9's table whole, none dropped and none
-        # added, at most four options, time-sensitivity only on the asking worker's or John's word and never for a deadline, the line as last printed,
+        # added, at most four options, time-sensitivity only on the asking worker's or John's word and never for a deadline, the line as the pane shows it,
         # protection as the Questions row's cell says, and the record's size
         ("a key dropped from the record", RECORD_ROWS[14] + "\n", "", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
         ("a key outside the seventeen", RECORD_ROWS[16] + "\n", RECORD_ROWS[16] + "\n| `note` | anything else you want to say |\n",
@@ -7659,7 +7681,8 @@ def test_docs_checks_catch_each_pinned_regression(d):
          "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
         ("a deadline that makes a question time-sensitive", ", else `false`: a deadline, however near, never makes it so |", ", else `false` |",
          "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
-        ("a line that may differ from the pane's", "exactly as you last printed it, the 4-hour form once you have printed that", "in your own words",
+        ("a line that may differ from the pane's", "exactly as the pane shows it once this turn's final text is printed: its first form until the turn that "
+         "first prints the 4-hour form, and the 4-hour form from that turn on", "in your own words",
          "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
         ("protection that the record may set below the row's", ", as the Questions row's `protected` cell says", "",
          "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
@@ -7684,7 +7707,20 @@ def test_docs_checks_catch_each_pinned_regression(d):
         ("a closed example without its decision", ", \"decision\": \"D-2\"}`.", "}`.", "docs: section 9 of CLAUDE.md puts the record's lines last"),
         # Phase 2D of the agent inbox (contracts C8.5 and C8.11): S1 and S4 are one change of the text and its version 2
         ("the text's version left at 1", f"# Topic steward\n{TEXT_VERSION_LINE}\n", "# Topic steward\nText version: 1\n",
-         "docs: CLAUDE.md gives its text version directly under its title"))
+         "docs: CLAUDE.md gives its text version directly under its title"),
+        # The final review of the phase 2D branch (2026-11-13), S-A: at the 4-hour line `ask` and each option's `text` follow the line as the 4-hour
+        # form words it, `line` is the line as the pane shows it once the turn's final text is printed, and `ask` and the options' words are that
+        # `line`'s own
+        ("an ask and options left as the first line's at the 4-hour line", " In the 4-hour turn, `ask` and each option's `text` follow the line as the "
+         "4-hour form now words it, which is often more briefly than before, since that form adds its three words within the same margin.", "",
+         "docs: section 9 of CLAUDE.md keeps one record for each question"),
+        ("a line written as last printed, one turn late at the 4-hour line", "exactly as the pane shows it once this turn's final text is printed: its "
+         "first form until the turn that first prints the 4-hour form, and the 4-hour form from that turn on",
+         "exactly as you last printed it, the 4-hour form once you have printed that", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        ("an ask that may keep the question's first words", "| `ask` | the `<text>` of this record's `line`, word for word |",
+         "| `ask` | the question's `<text>` as you first asked it |", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        ("options that may keep the first line's words", "the letters of this record's `line` from `A` in order, each with that line's own words for it",
+         "the question's letters from `A` in order, each with the words you first gave it", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"))
     for i, (what, old, new, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"regression-{i}", "CLAUDE.md", old, new))
         ok(old in good and any(f.startswith(failure) for f in failures), f"docs: docs_checks catches {what} (got {without_question_marks(repr(failures))})")

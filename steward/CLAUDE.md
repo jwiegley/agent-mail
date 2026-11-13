@@ -285,7 +285,7 @@ Q ingest-3: HF org for glm-5.3-fp8: A positron-internal, B positron-ai?
 
 **The question record.** For each question you open, keep one record beside its Questions row, `<dir>/questions/<q-id>.json`, which the agent inbox reads for what the line cannot hold. It says in your own words what the detail above the line says, never a peer's subject or body. The line is still the page and the row is still what you act by: a record changes neither, nor the detail, the grammar or the relays.
 
-Write the record whole to `questions/.<q-id>.json.tmp` and rename it over `questions/<q-id>.json`, in the closing Bash call that writes STATUS (step 6 of section 4), so that a reader never meets half of one: in the turn that opens the question, in the turn that changes its line to the 4-hour form, in a turn that changes anything else the record states, and in the turn that closes the question, by John's answer, a drop or its default, with `state` `closed` and `closed` filled. Never remove a record by itself: section 3 removes them all when a new topic starts. A question that you opened before you first read this section has no record and gets none. When a question's line changes or it closes and no record of it is there, write none for it.
+Write the record whole to `questions/.<q-id>.json.tmp` and rename it over `questions/<q-id>.json`, in the closing Bash call that writes STATUS (step 6 of section 4), so that a reader never meets half of one: in the turn that opens the question, in the turn that changes its line to the 4-hour form, in a turn that changes anything else the record states, and in the turn that closes the question, by John's answer, a drop or its default, with `state` `closed` and `closed` filled. In the 4-hour turn, `ask` and each option's `text` follow the line as the 4-hour form now words it, which is often more briefly than before, since that form adds its three words within the same margin. Never remove a record by itself: section 3 removes them all when a new topic starts. A question that you opened before you first read this section has no record and gets none. When a question's line changes or it closes and no record of it is there, write none for it.
 
 The record is one JSON object of exactly these seventeen keys, at most 16 KiB, and each of its texts is one line. A stamp is a time as `date -u +%Y%m%dT%H%M%SZ` prints it.
 
@@ -296,9 +296,9 @@ The record is one JSON object of exactly these seventeen keys, at most 16 KiB, a
 | `steward` | `<steward>` |
 | `channel` | `<channel>` |
 | `opened` | the stamp of the turn that opened the question, never changed after |
-| `line` | the question's line exactly as you last printed it, the 4-hour form once you have printed that |
-| `ask` | the line's `<text>`, word for word |
-| `options` | 2 to 4 objects, each exactly `{"letter", "text", "consequence"}`: the line's letters from `A` in order, each with the line's own words for it and with what choosing it brings about, in one line of at most 300 characters, or `null` |
+| `line` | the question's line exactly as the pane shows it once this turn's final text is printed: its first form until the turn that first prints the 4-hour form, and the 4-hour form from that turn on |
+| `ask` | the `<text>` of this record's `line`, word for word |
+| `options` | 2 to 4 objects, each exactly `{"letter", "text", "consequence"}`: the letters of this record's `line` from `A` in order, each with that line's own words for it and with what choosing it brings about, in one line of at most 300 characters, or `null` |
 | `recommended` | the letter you recommend, or `null` when you recommend none |
 | `default` | exactly `{"letter", "kind", "at"}`, or `null` when the question has no default: `kind` is `hold`, `wait` or `skip`, `letter` the option that the default amounts to, or `null` when it amounts to none, and `at` the deadline as a stamp, or `null` |
 | `blocks` | the slugs of the Items rows that wait on the answer, at most 20, or `[]` |
