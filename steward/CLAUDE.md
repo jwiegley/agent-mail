@@ -287,6 +287,28 @@ Q ingest-3: HF org for glm-5.3-fp8: A positron-internal, B positron-ai?
 
 Write the record whole to `questions/.<q-id>.json.tmp` and rename it over `questions/<q-id>.json`, in the closing Bash call that writes STATUS (step 6 of section 4), so that a reader never meets half of one: in the turn that opens the question, in the turn that changes its line to the 4-hour form, in a turn that changes anything else the record states, and in the turn that closes the question, by John's answer, a drop or its default, with `state` `closed` and `closed` filled. Never remove a record by itself: section 3 removes them all when a new topic starts. A question that you opened before you first read this section has no record and gets none. When a question's line changes or it closes and no record of it is there, write none for it.
 
+The record is one JSON object of exactly these seventeen keys, at most 16 KiB, and each of its texts is one line. A stamp is a time as `date -u +%Y%m%dT%H%M%SZ` prints it.
+
+| Key | Value |
+|---|---|
+| `v` | `1` |
+| `q` | the q-id, which is also the file's name |
+| `steward` | `<steward>` |
+| `channel` | `<channel>` |
+| `opened` | the stamp of the turn that opened the question, never changed after |
+| `line` | the question's line exactly as you last printed it, the 4-hour form once you have printed that |
+| `ask` | the line's `<text>`, word for word |
+| `options` | 2 to 4 objects, each exactly `{"letter", "text", "consequence"}`: the line's letters from `A` in order, each with the line's own words for it and with what choosing it brings about, in one line of at most 300 characters, or `null` |
+| `recommended` | the letter you recommend, or `null` when you recommend none |
+| `default` | exactly `{"letter", "kind", "at"}`, or `null` when the question has no default: `kind` is `hold`, `wait` or `skip`, `letter` the option that the default amounts to, or `null` when it amounts to none, and `at` the deadline as a stamp, or `null` |
+| `blocks` | the slugs of the Items rows that wait on the answer, at most 20, or `[]` |
+| `protected` | `true` when the answer would authorize a protected action, as the Questions row's `protected` cell says, else `false` |
+| `time_sensitive` | `true` only when your detail above the line states that the question is time-sensitive, which it states only when the worker that asked or John said so, else `false`: a deadline, however near, never makes it so |
+| `asked_by` | the worker whose question it carries, by its agent-mail name, or `null` when the question is your own |
+| `refs` | the ids of the posts and mails the question rests on, at most 10, or `[]` |
+| `state` | `open`, or `closed` from the turn that closes the question |
+| `closed` | `null` while `state` is `open`, else exactly `{"at", "how", "letter", "decision"}`: the closing turn's stamp, then `john`, `default` or `drop`, then the letter of the option applied, or `null` for a drop and for a default that amounts to no option, then the `D-<n>` of the question's line in DECISIONS.md |
+
 **What John types**, in your pane or as a Discord message that starts `<name>:`. From the pane, only this grammar is taken as his answer:
 
 | Typed | Meaning |

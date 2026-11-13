@@ -6544,6 +6544,49 @@ def test_the_new_topics_reset_clears_the_records_and_nothing_else(d):
     ok(tree(bare) == untouched, "docs: on a conductor directory that has no questions/, the reset's command writes and removes nothing")
 
 
+# The record's seventeen keys, as the contracts' C8.11 names and bounds them, each row of section 9's table pinned whole. What the table says beyond the
+# contract: protection follows the Questions row's cell, and a steward states time-sensitivity only when the worker that asked or John said so, since a
+# time-sensitive item breaks through John's Focus (the agent inbox design, 4.5).
+RECORD_KEYS = ("v", "q", "steward", "channel", "opened", "line", "ask", "options", "recommended", "default", "blocks", "protected", "time_sensitive",
+               "asked_by", "refs", "state", "closed")
+RECORD_INTRO = ("The record is one JSON object of exactly these seventeen keys, at most 16 KiB, and each of its texts is one line. A stamp is a time as "
+                "`date -u +%Y%m%dT%H%M%SZ` prints it.")
+RECORD_ROWS = (
+    "| `v` | `1` |",
+    "| `q` | the q-id, which is also the file's name |",
+    "| `steward` | `<steward>` |",
+    "| `channel` | `<channel>` |",
+    "| `opened` | the stamp of the turn that opened the question, never changed after |",
+    "| `line` | the question's line exactly as you last printed it, the 4-hour form once you have printed that |",
+    "| `ask` | the line's `<text>`, word for word |",
+    "| `options` | 2 to 4 objects, each exactly `{\"letter\", \"text\", \"consequence\"}`: the line's letters from `A` in order, each with the line's own "
+    "words for it and with what choosing it brings about, in one line of at most 300 characters, or `null` |",
+    "| `recommended` | the letter you recommend, or `null` when you recommend none |",
+    "| `default` | exactly `{\"letter\", \"kind\", \"at\"}`, or `null` when the question has no default: `kind` is `hold`, `wait` or `skip`, `letter` the "
+    "option that the default amounts to, or `null` when it amounts to none, and `at` the deadline as a stamp, or `null` |",
+    "| `blocks` | the slugs of the Items rows that wait on the answer, at most 20, or `[]` |",
+    "| `protected` | `true` when the answer would authorize a protected action, as the Questions row's `protected` cell says, else `false` |",
+    "| `time_sensitive` | `true` only when your detail above the line states that the question is time-sensitive, which it states only when the worker "
+    "that asked or John said so, else `false`: a deadline, however near, never makes it so |",
+    "| `asked_by` | the worker whose question it carries, by its agent-mail name, or `null` when the question is your own |",
+    "| `refs` | the ids of the posts and mails the question rests on, at most 10, or `[]` |",
+    "| `state` | `open`, or `closed` from the turn that closes the question |",
+    "| `closed` | `null` while `state` is `open`, else exactly `{\"at\", \"how\", \"letter\", \"decision\"}`: the closing turn's stamp, then `john`, "
+    "`default` or `drop`, then the letter of the option applied, or `null` for a drop and for a default that amounts to no option, then the `D-<n>` of the "
+    "question's line in DECISIONS.md |")
+
+
+def test_claude_md_gives_the_records_seventeen_keys(d):
+    nine = claude_section(claude_md(), 9).splitlines()
+    ok([line for line in nine if line.startswith("The record is one JSON object")] == [RECORD_INTRO],
+       "docs: section 9 of CLAUDE.md gives the record as one JSON object of exactly seventeen keys, at most 16 KiB, each of its texts one line, as pinned")
+    start = nine.index("| Key | Value |") if "| Key | Value |" in nine else len(nine)
+    rows = tuple(itertools.takewhile(lambda line: line.startswith("|"), nine[start + 2:]))
+    ok(rows == RECORD_ROWS, f"docs: section 9 of CLAUDE.md gives the record's keys as pinned, row for row (got {without_question_marks(repr(rows))})")
+    ok(tuple(row.split("`")[1] for row in RECORD_ROWS) == RECORD_KEYS and len(set(RECORD_KEYS)) == 17,
+       "docs: the pinned rows name the seventeen keys of the agent inbox contracts' C8.11, each once and in the table's order")
+
+
 def test_shared_and_heartbeat(d):
     s = read(os.path.join(REPO, "steward", "SHARED.md")); h = read(os.path.join(REPO, "steward", "HEARTBEAT_RULES.md"))
     ok("own CLAUDE.md governs" in s and "auto-respond" in s and "never" in s.lower(), "docs: SHARED.md defers and forbids")
@@ -6833,6 +6876,7 @@ DOCS_CHECKS = (test_claude_md, test_claude_md_headings_are_in_order, test_claude
                test_claude_md_states_its_text_version,
                test_claude_md_records_a_pause_in_its_state,
                test_claude_md_keeps_a_record_of_each_question,
+               test_claude_md_gives_the_records_seventeen_keys,
                test_shared_and_heartbeat,
                test_shared_and_heartbeat_forbid_what_spec_6_4_lists_and_grant_nothing, test_shared_and_heartbeat_hold_exactly_their_pinned_sentences,
                test_worker_md, test_worker_md_matches_what_claude_md_files_and_sends, test_worker_md_keeps_its_checks_and_safety_sentences_as_pinned,
@@ -7306,7 +7350,24 @@ def test_docs_checks_catch_each_pinned_regression(d):
          "docs: step 6 of section 4 of CLAUDE.md writes each question record"),
         ("questions/ left out of the steward's files", RECORD_FILES_ROW + "\n", "", "docs: section 11 of CLAUDE.md lists questions/<q-id>.json"),
         ("a new topic that keeps the closed topic's records", ", and every file under `questions/` (`find <dir>/questions -type f -delete`, when the directory "
-         "is there), since the new topic numbers its questions from 1 again", "", "docs: section 3 of CLAUDE.md removes every file under questions/"))
+         "is there), since the new topic numbers its questions from 1 again", "", "docs: section 3 of CLAUDE.md removes every file under questions/"),
+        # Phase 2D of the agent inbox (contracts C8.11), S1: the record's seventeen keys, each row of section 9's table whole, none dropped and none
+        # added, at most four options, time-sensitivity only on the asking worker's or John's word and never for a deadline, the line as last printed,
+        # protection as the Questions row's cell says, and the record's size
+        ("a key dropped from the record", RECORD_ROWS[14] + "\n", "", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        ("a key outside the seventeen", RECORD_ROWS[16] + "\n", RECORD_ROWS[16] + "\n| `note` | anything else you want to say |\n",
+         "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        ("a fifth option allowed", "| `options` | 2 to 4 objects", "| `options` | 2 to 5 objects", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        ("time-sensitivity left to the steward's own judgement", ", which it states only when the worker that asked or John said so", "",
+         "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        ("a deadline that makes a question time-sensitive", ", else `false`: a deadline, however near, never makes it so |", ", else `false` |",
+         "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        ("a line that may differ from the pane's", "exactly as you last printed it, the 4-hour form once you have printed that", "in your own words",
+         "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        ("protection that the record may set below the row's", ", as the Questions row's `protected` cell says", "",
+         "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        ("the record's size left open", "seventeen keys, at most 16 KiB, and", "seventeen keys, and",
+         "docs: section 9 of CLAUDE.md gives the record as one JSON object"))
     for i, (what, old, new, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"regression-{i}", "CLAUDE.md", old, new))
         ok(old in good and any(f.startswith(failure) for f in failures), f"docs: docs_checks catches {what} (got {without_question_marks(repr(failures))})")
