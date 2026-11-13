@@ -6784,6 +6784,75 @@ def test_question_record_failure_names_the_first_field_that_fails(d):
        "docs: the names a failure can have are the contracts' fixed list, file, json, keys and the seventeen keys in the table's order, and the cap is 16 KiB")
 
 
+# How the record is written (contracts C8.11; the coordinator's ruling 13 of phase 2D): its lines come last in the closing call, so that a record that
+# fails keeps STATUS, the state file and the metrics from nothing; a here-document goes through jq into the temporary file, which is renamed only when jq
+# took it; a call that writes several records ends with the status of the last, so jq's error for an earlier one is a failure's sign too; and the call's
+# text holds no question mark, since the mark that ends the line is left off and jq puts it back, so that no row of the call can
+# be a question line for John's scanner, whatever rows it reads. The two paragraphs and the call's two command lines are pinned whole.
+RECORD_CALL_PARAGRAPH = ("The record's lines come last in the closing call, after its STATUS, steward-state.json and metrics lines, so that a record that "
+                         "fails keeps none of those from being written. The call's text holds no question mark: leave the mark off the end of `line` in "
+                         "what you write, and the call's `jq` puts it back, `[63] | implode` being the mark. Use no double quote and no backslash in any "
+                         "text of the record. For example:")
+RECORD_CALL_LINES = ("mkdir -p <dir>/questions",
+                     "jq -c '.line += ([63] | implode)' > <dir>/questions/.ingest-3.json.tmp <<'EOF' && mv <dir>/questions/.ingest-3.json.tmp "
+                     "<dir>/questions/ingest-3.json")
+RECORD_FAILS_PARAGRAPH = ("When that call fails, or its `jq` prints an error for one record while a later one goes through, that record did not parse, "
+                          "and the one before it, if any, still stands: write it again, corrected, in one more Bash call before your final text. At the "
+                          "close the record is written again with `\"state\": \"closed\"` and, for John's answer A recorded as D-2, `\"closed\": "
+                          "{\"at\": \"20261102T204000Z\", \"how\": \"john\", \"letter\": \"A\", \"decision\": \"D-2\"}`.")
+
+
+def record_example(section):
+    """The record that the example call of SECTION, section 9 of a CLAUDE.md, writes, as (the block's lines, the record): the one fenced block that holds a
+    here-document, and the object its body gives with the mark put back on its line, as the call's jq does; ([], None) when there is not exactly one such
+    block, and (the lines, None) when its body is no JSON object with a text for its line."""
+    blocks = [part.splitlines() for fenced, part in fenced_parts(section) if fenced and "<<'EOF'" in part]
+    if len(blocks) != 1:
+        return [], None
+    try:
+        record = json.loads("\n".join(blocks[0][3:-2]))
+    except ValueError:
+        return blocks[0], None
+    if type(record) is not dict or type(record.get("line")) is not str:
+        return blocks[0], None
+    return blocks[0], dict(record, line=record["line"] + "?")
+
+
+def test_claude_md_shows_a_record_call_that_holds_no_question_mark(d):
+    nine = claude_section(claude_md(), 9)
+    lines = nine.splitlines()
+    ok([line for line in lines if line.startswith("The record's lines come last")] == [RECORD_CALL_PARAGRAPH]
+       and [line for line in lines if line.startswith("When that call fails")] == [RECORD_FAILS_PARAGRAPH],
+       "docs: section 9 of CLAUDE.md puts the record's lines last in the closing call, keeps the question mark out of the call's text, and says what to do "
+       "when the call fails, as pinned")
+    block, record = record_example(nine)
+    ok(tuple(block[:3]) == ("```sh", *RECORD_CALL_LINES) and block[-2:] == ["EOF", "```"] and not any("?" in line for line in block),
+       "docs: the example call of section 9 makes questions/, writes the record through jq to the temporary file, renames it only when jq took it, "
+       "and holds no question mark on any line")
+    ok(record is not None and record == RECORD_GOOD and record["line"] in question_line_examples(nine),
+       "docs: the example's record is the one this helper checks, and its line, with the mark that jq puts back, is the section's own example line")
+    still = RECORD_GOOD["line"].replace("Q ingest-3:", "Q ingest-3 still open 4h:")
+    raws = [json.dumps(each).encode() for each in (record, dict(record or {}, state="closed", closed=RECORD_CLOSED), dict(record or {}, line=still))]
+    found = [question_record_failure(raw, "ingest-3", "conductor-ingest-steward") for raw in raws]
+    ok(found == [None, None, None] and json.dumps(RECORD_CLOSED) in RECORD_FAILS_PARAGRAPH,
+       "docs: the example's record validates under the contracts' C8.11 as written, as closed by the text's own closed object, and with its 4-hour "
+       f"line (got {found})")
+
+
+def test_a_record_written_as_the_text_says_validates_in_a_conductor_directory(d):
+    _, record = record_example(claude_section(claude_md(), 9))
+    where = conductor_dir(d)  # ingest-steward, with no questions/ yet: a steward that takes the text in the middle of a topic
+    questions = os.path.join(where, "questions")
+    os.makedirs(questions, exist_ok=True)  # the call's mkdir -p
+    temporary = write(questions, ".ingest-3.json.tmp", json.dumps(record, separators=(",", ":")) + "\n")  # what jq -c writes
+    os.replace(temporary, os.path.join(questions, "ingest-3.json"))  # the call's mv
+    names = os.listdir(questions)
+    with open(os.path.join(questions, "ingest-3.json"), "rb") as f:
+        raw = f.read()
+    ok(names == ["ingest-3.json"] and question_record_failure(raw, names[0][:-len(".json")], "conductor-" + os.path.basename(where)) is None,
+       "docs: the example's record, written to its temporary name and renamed in a conductor directory, leaves one file, whose name gives its q and whose "
+       "directory gives its steward, and it validates")
+
 
 def test_shared_and_heartbeat(d):
     s = read(os.path.join(REPO, "steward", "SHARED.md")); h = read(os.path.join(REPO, "steward", "HEARTBEAT_RULES.md"))
@@ -7075,6 +7144,7 @@ DOCS_CHECKS = (test_claude_md, test_claude_md_headings_are_in_order, test_claude
                test_claude_md_records_a_pause_in_its_state,
                test_claude_md_keeps_a_record_of_each_question,
                test_claude_md_gives_the_records_seventeen_keys,
+               test_claude_md_shows_a_record_call_that_holds_no_question_mark,
                test_shared_and_heartbeat,
                test_shared_and_heartbeat_forbid_what_spec_6_4_lists_and_grant_nothing, test_shared_and_heartbeat_hold_exactly_their_pinned_sentences,
                test_worker_md, test_worker_md_matches_what_claude_md_files_and_sends, test_worker_md_keeps_its_checks_and_safety_sentences_as_pinned,
@@ -7565,7 +7635,24 @@ def test_docs_checks_catch_each_pinned_regression(d):
         ("protection that the record may set below the row's", ", as the Questions row's `protected` cell says", "",
          "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
         ("the record's size left open", "seventeen keys, at most 16 KiB, and", "seventeen keys, and",
-         "docs: section 9 of CLAUDE.md gives the record as one JSON object"))
+         "docs: section 9 of CLAUDE.md gives the record as one JSON object"),
+        # Phase 2D of the agent inbox (contracts C8.11; the coordinator's ruling 13), S1: the record's call, its lines last in the closing call
+        # after STATUS, no question mark on any line of it, questions/ made first, the record through jq to the temporary file and renamed only
+        # when jq took it, a way back from a call that failed, and an example record that C8.11 accepts, open and closed
+        ("a question mark in the record's call", "B positron-ai\",\n \"ask\"", "B positron-ai?\",\n \"ask\"",
+         "docs: the example call of section 9 makes questions/"),
+        ("the record written in place", " > <dir>/questions/.ingest-3.json.tmp <<'EOF' && mv <dir>/questions/.ingest-3.json.tmp <dir>/questions/ingest-3.json",
+         " > <dir>/questions/ingest-3.json <<'EOF'", "docs: the example call of section 9 makes questions/"),
+        ("the record renamed whether or not jq took it", "<<'EOF' && mv", "<<'EOF'; mv", "docs: the example call of section 9 makes questions/"),
+        ("the questions directory taken as given", "mkdir -p <dir>/questions\n", "", "docs: the example call of section 9 makes questions/"),
+        ("the record's lines put before STATUS", "come last in the closing call, after its STATUS, steward-state.json and metrics lines,",
+         "come first in the closing call,", "docs: section 9 of CLAUDE.md puts the record's lines last"),
+        ("the mark written into the call", "leave the mark off the end of `line` in what you write, and the call's `jq` puts it back", "write `line` with its mark",
+         "docs: section 9 of CLAUDE.md puts the record's lines last"),
+        ("no way back from a call that failed", "write it again, corrected, in one more Bash call before your final text", "leave it",
+         "docs: section 9 of CLAUDE.md puts the record's lines last"),
+        ("an example record that C8.11 refuses", "\"recommended\": \"A\",", "\"recommended\": \"C\",", "docs: the example's record is the one this helper checks"),
+        ("a closed example without its decision", ", \"decision\": \"D-2\"}`.", "}`.", "docs: section 9 of CLAUDE.md puts the record's lines last"))
     for i, (what, old, new, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"regression-{i}", "CLAUDE.md", old, new))
         ok(old in good and any(f.startswith(failure) for f in failures), f"docs: docs_checks catches {what} (got {without_question_marks(repr(failures))})")
@@ -7938,6 +8025,7 @@ def section_docs(d):
     test_docs_checks_keeps_to_its_limits(d)
     test_the_new_topics_reset_clears_the_records_and_nothing_else(d)
     test_question_record_failure_names_the_first_field_that_fails(d)
+    test_a_record_written_as_the_text_says_validates_in_a_conductor_directory(d)
     test_the_name_grammar_agrees_in_its_two_copies(d)
     test_the_grammar_check_catches_each_copy_that_drifts(d)
 

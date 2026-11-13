@@ -309,6 +309,27 @@ The record is one JSON object of exactly these seventeen keys, at most 16 KiB, a
 | `state` | `open`, or `closed` from the turn that closes the question |
 | `closed` | `null` while `state` is `open`, else exactly `{"at", "how", "letter", "decision"}`: the closing turn's stamp, then `john`, `default` or `drop`, then the letter of the option applied, or `null` for a drop and for a default that amounts to no option, then the `D-<n>` of the question's line in DECISIONS.md |
 
+The record's lines come last in the closing call, after its STATUS, steward-state.json and metrics lines, so that a record that fails keeps none of those from being written. The call's text holds no question mark: leave the mark off the end of `line` in what you write, and the call's `jq` puts it back, `[63] | implode` being the mark. Use no double quote and no backslash in any text of the record. For example:
+
+```sh
+mkdir -p <dir>/questions
+jq -c '.line += ([63] | implode)' > <dir>/questions/.ingest-3.json.tmp <<'EOF' && mv <dir>/questions/.ingest-3.json.tmp <dir>/questions/ingest-3.json
+{"v": 1, "q": "ingest-3", "steward": "conductor-ingest-steward", "channel": "ingest",
+ "opened": "20261102T181000Z",
+ "line": "Q ingest-3: HF org for glm-5.3-fp8: A positron-internal, B positron-ai",
+ "ask": "HF org for glm-5.3-fp8",
+ "options": [{"letter": "A", "text": "positron-internal", "consequence": "the upload stays private to the org"},
+             {"letter": "B", "text": "positron-ai", "consequence": "the upload is public at once"}],
+ "recommended": "A",
+ "default": {"letter": null, "kind": "hold", "at": "20261103T020000Z"},
+ "blocks": ["glm53-fp8"], "protected": true, "time_sensitive": false,
+ "asked_by": "glm-5.2", "refs": ["ingest_20261102T180200.120554Z_from-glm-5.2_0aa3b9d8"],
+ "state": "open", "closed": null}
+EOF
+```
+
+When that call fails, or its `jq` prints an error for one record while a later one goes through, that record did not parse, and the one before it, if any, still stands: write it again, corrected, in one more Bash call before your final text. At the close the record is written again with `"state": "closed"` and, for John's answer A recorded as D-2, `"closed": {"at": "20261102T204000Z", "how": "john", "letter": "A", "decision": "D-2"}`.
+
 **What John types**, in your pane or as a Discord message that starts `<name>:`. From the pane, only this grammar is taken as his answer:
 
 | Typed | Meaning |
