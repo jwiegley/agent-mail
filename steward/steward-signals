@@ -6454,7 +6454,8 @@ def test_steward_text_gives_the_relay_label_as_pinned(d):
 
 # S3 of the agent inbox design: the steward text carries its version directly under its title, and at each fresh context a steward whose topic is not
 # closed merges that number into steward-state.json as text_version, which the agent inbox's gateway reads before it answers that steward's questions.
-# Version 1 is the first text with S2 and S3; each later change to the steward text under rollout decision 69 adds one.
+# Version 1 is the first text with S2 and S3; each later change to the steward text under rollout decision 69 adds one. Version 2 is the text with S1, the
+# question records, and S4, the paused key (contracts C8.5 and C8.11).
 TEXT_VERSION_LINE = "Text version: 2"
 
 
@@ -7116,6 +7117,33 @@ def test_steward_readme_matches_the_steward(d):
        f"(CLAUDE.md is {size} bytes, about {(size + 512) // 1024} KB; the README says {without_question_marks(repr(said))})")
 
 
+# What steward/README.md tells John of version 2 of the text (the agent inbox's phase 2D): the records among the steward's files, one sentence in section 5,
+# the record in rows 11 and 17 of the runbook, where his test steward shows that the call that writes it pages nothing, and questions/ in the clean-up
+# after day zero, so that day zero's records do not lie under the real topic.
+README_RECORD_SENTENCE = ("From version 2 of its text a steward also keeps a record of each question it opens, `questions/<q-id>.json` in its directory, "
+                          "from which the agent inbox takes each option's consequence, the steward's recommendation, what the question blocks and whether "
+                          "it is time-sensitive, and `pause` writes `paused` into its steward-state.json, which the agent inbox shows as Paused until "
+                          "`resume` removes it.")
+README_ROW_11_RECORD = ("From version 2 of the steward's text, `jq -r '.line, .state' ~/.local/share/agent-deck/conductor/ingest-steward/questions/ingest-1.json` "
+                        "prints the line as paged and `open`, `ls -A` of that directory shows no `.ingest-1.json.tmp`, and Discord still shows the one page: "
+                        "the call that wrote the record pages nothing. |")
+README_ROW_17_RECORD = ("From version 2, `jq -c '.state, .closed' ~/.local/share/agent-deck/conductor/ingest-steward/questions/ingest-1.json` prints "
+                        "`\"closed\"` and `{\"at\":\"<UTC>\",\"how\":\"john\",\"letter\":\"A\",\"decision\":\"D-<n>\"}`. |")
+
+
+def test_steward_readme_tells_john_of_the_records(d):
+    r = read(os.path.join(REPO, "steward", "README.md"))
+    files = [s for s in sentences(r) if s.startswith("A steward keeps its own files in")]
+    ok(len(files) == 1 and "steward-state.json, `log/`, `metrics/` and `questions/`, beside its POLICY.md" in files[0],
+       "docs: steward/README.md lists questions/ among the steward's files")
+    ok(r.count(README_RECORD_SENTENCE) == 1, "docs: steward/README.md section 5 says what version 2 of the text adds for the agent inbox, the records and paused, once")
+    rows = [line for line in r.splitlines() if line.startswith(("| 11. ", "| 17. "))]
+    ok(len(rows) == 2 and rows[0].endswith(" " + README_ROW_11_RECORD) and rows[1].endswith(" " + README_ROW_17_RECORD),
+       "docs: rows 11 and 17 of the runbook check the question's record, open with the line as paged and one page, then closed by John's answer")
+    moved = [part for fenced, part in fenced_parts(r) if fenced and 'mkdir "$A" && mv -n' in part]
+    ok(len(moved) == 1 and '"$D/metrics" "$D/questions" ' in moved[0], "docs: the clean-up after day zero moves questions/ into the dated directory with the other files")
+
+
 def test_steward_readme_gives_the_join_line_for_a_steward(d):
     found = [line for line in read(os.path.join(REPO, "steward", "README.md")).splitlines() if "/mailbox conductor-" in line]
     ok(found == [README_JOIN_LINE],
@@ -7149,7 +7177,7 @@ DOCS_CHECKS = (test_claude_md, test_claude_md_headings_are_in_order, test_claude
                test_shared_and_heartbeat_forbid_what_spec_6_4_lists_and_grant_nothing, test_shared_and_heartbeat_hold_exactly_their_pinned_sentences,
                test_worker_md, test_worker_md_matches_what_claude_md_files_and_sends, test_worker_md_keeps_its_checks_and_safety_sentences_as_pinned,
                test_worker_md_has_no_silence_rule, test_worker_md_tells_members_of_the_send_log, test_steward_readme_and_pointer, test_steward_readme_gives_the_join_line_for_a_steward,
-               test_steward_readme_matches_the_steward)
+               test_steward_readme_matches_the_steward, test_steward_readme_tells_john_of_the_records)
 
 
 def test_strip_code_and_template(d):
@@ -7652,7 +7680,10 @@ def test_docs_checks_catch_each_pinned_regression(d):
         ("no way back from a call that failed", "write it again, corrected, in one more Bash call before your final text", "leave it",
          "docs: section 9 of CLAUDE.md puts the record's lines last"),
         ("an example record that C8.11 refuses", "\"recommended\": \"A\",", "\"recommended\": \"C\",", "docs: the example's record is the one this helper checks"),
-        ("a closed example without its decision", ", \"decision\": \"D-2\"}`.", "}`.", "docs: section 9 of CLAUDE.md puts the record's lines last"))
+        ("a closed example without its decision", ", \"decision\": \"D-2\"}`.", "}`.", "docs: section 9 of CLAUDE.md puts the record's lines last"),
+        # Phase 2D of the agent inbox (contracts C8.5 and C8.11): S1 and S4 are one change of the text and its version 2
+        ("the text's version left at 1", f"# Topic steward\n{TEXT_VERSION_LINE}\n", "# Topic steward\nText version: 1\n",
+         "docs: CLAUDE.md gives its text version directly under its title"))
     for i, (what, old, new, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"regression-{i}", "CLAUDE.md", old, new))
         ok(old in good and any(f.startswith(failure) for f in failures), f"docs: docs_checks catches {what} (got {without_question_marks(repr(failures))})")
@@ -7875,7 +7906,15 @@ def test_docs_checks_catch_each_regression_in_the_readme(d):
          "docs: steward/README.md section 5 shows S2's line once"),
         # S3 of the agent inbox design (John's answer 3, 2026-11-07): each planted relay of the runbook carries the label that names the app
         ("the old label in a planted relay", f"by: {RELAY_LABEL}, %s", f"by: {OLD_RELAY_LABEL}, %s", 1,
-         "docs: CLAUDE.md, WORKER.md and the READMEs give the relay label as pinned"))
+         "docs: CLAUDE.md, WORKER.md and the READMEs give the relay label as pinned"),
+        # Phase 2D of the agent inbox (contracts C8.5 and C8.11): what the README tells John of version 2 of the text, the records among the steward's
+        # files, section 5's sentence, the record in rows 11 and 17 of the runbook, and questions/ in the clean-up after day zero
+        ("questions/ left out of the steward's files", "`log/`, `metrics/` and `questions/`, beside", "`log/` and `metrics/`, beside", 1,
+         "docs: steward/README.md lists questions/"),
+        ("version 2 left out of section 5", " " + README_RECORD_SENTENCE, "", 1, "docs: steward/README.md section 5 says what version 2"),
+        ("row 11 no longer checking the record", " " + README_ROW_11_RECORD, " |", 1, "docs: rows 11 and 17 of the runbook check the question's record"),
+        ("row 17 no longer checking the closed record", " " + README_ROW_17_RECORD, " |", 1, "docs: rows 11 and 17 of the runbook check the question's record"),
+        ("day zero's records left under the real topic", '"$D/metrics" "$D/questions" ', '"$D/metrics" ', 1, "docs: the clean-up after day zero moves questions/"))
     for i, (what, old, new, count, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"readme-regression-{i}", name, old, new, count))
         ok(old in readme and any(f.startswith(failure) for f in failures),
