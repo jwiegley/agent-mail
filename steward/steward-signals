@@ -6498,7 +6498,9 @@ def test_claude_md_records_a_pause_in_its_state(d):
 # when its line changes or it closes gets none. The two paragraphs, the closing call's sentence and the row of the files are pinned whole.
 # The branch's final review (2026-11-13, S-A): the 4-hour form adds three words to a line that must keep its margin, so it often words the question or an
 # option more briefly, and the paragraph says that `ask` and each option's `text` then follow the line as that form words it: a record with the new line
-# and the old `ask` is one the gateway sets aside whole.
+# and the old `ask` is one the gateway sets aside whole. And S-D: the rule that the steward applies from its files names every occasion of a write, the
+# first record in the opening turn alone and none at the 4-hour form, at a stated change or at the close for a question that has no record, so that no
+# first record is made up at a stated change with an `opened` the steward no longer holds.
 RECORD_PARAGRAPH =("**The question record.** For each question you open, keep one record beside its Questions row, `<dir>/questions/<q-id>.json`, which "
                     "the agent inbox reads for what the line cannot hold. It says in your own words what the detail above the line says, never a peer's "
                     "subject or body. The line is still the page and the row is still what you act by: a record changes neither, nor the detail, the "
@@ -6510,7 +6512,8 @@ RECORD_WRITE_PARAGRAPH = ("Write the record whole to `questions/.<q-id>.json.tmp
                           "and each option's `text` follow the line as the 4-hour form now words it, which is often more briefly than before, since that "
                           "form adds its three words within the same margin. Never remove a record by "
                           "itself: section 3 removes them all when a new topic starts. A question that you opened before you first read this section has "
-                          "no record and gets none. When a question's line changes or it closes and no record of it is there, write none for it.")
+                          "no record and gets none. A question gets its first record only in the turn that opens it: when its line changes to the "
+                          "4-hour form, anything else that a record would state changes, or it closes, and no record of it is there, write none for it.")
 CLOSING_CALL_SENTENCE = ("Then, in one Bash call after the ledger edits, write `STATUS`, merge your keys into `steward-state.json` with `last_turn` set to "
                          "now, run `steward-signals metrics`, and write the record of each question that this turn opened, changed or closed (sections 9, "
                          "11 and 12).")
@@ -7758,7 +7761,14 @@ def test_docs_checks_catch_each_pinned_regression(d):
          "there would stay as typed: write each stamp of this turn in its digits, as `date -u +%Y%m%dT%H%M%SZ` printed them in a Bash call just before "
          "the closing call.", "", "docs: section 9 of CLAUDE.md puts the record's lines last"),
         ("an opened that may fall before topic_since", ", taken just before that turn's closing call, so never earlier than `topic_since`, and never",
-         ", never", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"))
+         ", never", "docs: section 9 of CLAUDE.md gives the record's keys as pinned"),
+        # The final review of the phase 2D branch (2026-11-13), S-D: the rule a steward applies from its files names every occasion of a write
+        ("a first record made up at a stated change", "A question gets its first record only in the turn that opens it: when its line changes to the "
+         "4-hour form, anything else that a record would state changes, or it closes, and no record of it is there, write none for it.",
+         "When a question's line changes or it closes and no record of it is there, write none for it.",
+         "docs: section 9 of CLAUDE.md keeps one record for each question"),
+        ("a first record allowed after the opening turn", "A question gets its first record only in the turn that opens it: when", "When",
+         "docs: section 9 of CLAUDE.md keeps one record for each question"))
     for i, (what, old, new, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"regression-{i}", "CLAUDE.md", old, new))
         ok(old in good and any(f.startswith(failure) for f in failures), f"docs: docs_checks catches {what} (got {without_question_marks(repr(failures))})")
