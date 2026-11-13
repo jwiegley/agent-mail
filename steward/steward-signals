@@ -7207,16 +7207,32 @@ def test_steward_readme_matches_the_steward(d):
 
 # What steward/README.md tells John of version 2 of the text (the agent inbox's phase 2D): the records among the steward's files, one sentence in section 5,
 # the record in rows 11 and 17 of the runbook, where his test steward shows that the call that writes it pages nothing, and questions/ in the clean-up
-# after day zero, so that day zero's records do not lie under the real topic.
+# after day zero, so that day zero's records do not lie under the real topic. The branch's final review (2026-11-13, S-F): the same two rows give John
+# his check by hand of S4, that pause writes paused (row 11), that a fresh context keeps the pause and that resume removes the key (row 17), row 11 names
+# the directory it lists, and section 7 says that no row runs the reset of a new topic and how to see it on test-steward from one weekly run to the next.
 README_RECORD_SENTENCE = ("From version 2 of its text a steward also keeps a record of each question it opens, `questions/<q-id>.json` in its directory, "
                           "from which the agent inbox takes each option's consequence, the steward's recommendation, what the question blocks and whether "
                           "it is time-sensitive, and `pause` writes `paused` into its steward-state.json, which the agent inbox shows as Paused until "
                           "`resume` removes it.")
 README_ROW_11_RECORD = ("From version 2 of the steward's text, `jq -r '.line, .state' ~/.local/share/agent-deck/conductor/ingest-steward/questions/ingest-1.json` "
-                        "prints the line as paged and `open`, `ls -A` of that directory shows no `.ingest-1.json.tmp`, and Discord still shows the one page: "
-                        "the call that wrote the record pages nothing. |")
+                        "prints the line as paged and `open`, `ls -A ~/.local/share/agent-deck/conductor/ingest-steward/questions` shows no "
+                        "`.ingest-1.json.tmp`, and Discord still shows the one page: the call that wrote the record pages nothing.")
+README_ROW_11_PAUSE = ("Then type `pause` in the steward's pane: it posts `STEWARD paused: mail each other directly`, and "
+                       "`jq .paused ~/.local/share/agent-deck/conductor/ingest-steward/steward-state.json` prints the pause's stamp. Leave the steward "
+                       "paused through row 17: it keeps filing and relaying, and rows 12 to 17 expect no NUDGE and no OFFER of it. |")
 README_ROW_17_RECORD = ("From version 2, `jq -c '.state, .closed' ~/.local/share/agent-deck/conductor/ingest-steward/questions/ingest-1.json` prints "
-                        "`\"closed\"` and `{\"at\":\"<UTC>\",\"how\":\"john\",\"letter\":\"A\",\"decision\":\"D-<n>\"}`. |")
+                        "`\"closed\"` and `{\"at\":\"<UTC>\",\"how\":\"john\",\"letter\":\"A\",\"decision\":\"D-<n>\"}`.")
+README_ROW_17_PAUSE = ("Then `agent-deck session command conductor-ingest-steward /clear`, and after the turn that a tick then starts (row 21 says what to do "
+                       "when none starts), `jq '.paused, .text_version' ~/.local/share/agent-deck/conductor/ingest-steward/steward-state.json` prints the "
+                       "same stamp as at row 11 and `2`: a fresh context keeps the pause.",
+                       "Then type `resume`: the steward posts `STEWARD resumed`, and `jq .paused` of the same file prints `null`. |")
+README_RESET_BULLET = ("- **The reset of a new topic.** No row starts a second topic on a conductor that has closed one, and the clean-up after day zero moves "
+                       "steward-state.json away, so the reset of CLAUDE.md section 3, which removes `paused` and every file under `questions/` when a new "
+                       "topic starts, never runs in section 6. To check it by hand on test-steward, type `pause` before row 29's `close` in one weekly run, "
+                       "and leave `\"$D/steward-state.json\"` and `\"$D/questions\"` out of that run's `mv`. The next run's row 1 then starts a topic on a "
+                       "closed conductor: after its turn, `ls -A ~/.local/share/agent-deck/conductor/test-steward/questions` prints nothing, "
+                       "`jq .paused ~/.local/share/agent-deck/conductor/test-steward/steward-state.json` prints `null`, and its questions are numbered "
+                       "from 1 again.")
 
 
 def test_steward_readme_tells_john_of_the_records(d):
@@ -7226,8 +7242,14 @@ def test_steward_readme_tells_john_of_the_records(d):
        "docs: steward/README.md lists questions/ among the steward's files")
     ok(r.count(README_RECORD_SENTENCE) == 1, "docs: steward/README.md section 5 says what version 2 of the text adds for the agent inbox, the records and paused, once")
     rows = [line for line in r.splitlines() if line.startswith(("| 11. ", "| 17. "))]
-    ok(len(rows) == 2 and rows[0].endswith(" " + README_ROW_11_RECORD) and rows[1].endswith(" " + README_ROW_17_RECORD),
-       "docs: rows 11 and 17 of the runbook check the question's record, open with the line as paged and one page, then closed by John's answer")
+    ok(len(rows) == 2 and rows[0].endswith(" ".join(("", README_ROW_11_RECORD, README_ROW_11_PAUSE)))
+       and rows[1].endswith(" ".join(("", README_ROW_17_RECORD, *README_ROW_17_PAUSE))),
+       "docs: rows 11 and 17 of the runbook check the question's record, open with the line as paged and one page, then closed by John's answer, and "
+       "the pause: written at row 11, kept across a fresh context at row 17 and removed there by resume")
+    reset = [line for line in r.splitlines() if line.startswith("- **The reset of a new topic.**")]
+    ok(reset == [README_RESET_BULLET] and reset[0] in r[r.find("\n## 7. "):],
+       "docs: steward/README.md's section 7 says that no row runs the reset of a new topic, and how to check by hand on test-steward that it removes "
+       "paused and every file under questions/")
     moved = [part for fenced, part in fenced_parts(r) if fenced and 'mkdir "$A" && mv -n' in part]
     ok(len(moved) == 1 and '"$D/metrics" "$D/questions" ' in moved[0], "docs: the clean-up after day zero moves questions/ into the dated directory with the other files")
 
@@ -8034,8 +8056,22 @@ def test_docs_checks_catch_each_regression_in_the_readme(d):
         ("questions/ left out of the steward's files", "`log/`, `metrics/` and `questions/`, beside", "`log/` and `metrics/`, beside", 1,
          "docs: steward/README.md lists questions/"),
         ("version 2 left out of section 5", " " + README_RECORD_SENTENCE, "", 1, "docs: steward/README.md section 5 says what version 2"),
-        ("row 11 no longer checking the record", " " + README_ROW_11_RECORD, " |", 1, "docs: rows 11 and 17 of the runbook check the question's record"),
-        ("row 17 no longer checking the closed record", " " + README_ROW_17_RECORD, " |", 1, "docs: rows 11 and 17 of the runbook check the question's record"),
+        ("row 11 no longer checking the record", " " + README_ROW_11_RECORD, "", 1, "docs: rows 11 and 17 of the runbook check the question's record"),
+        ("row 17 no longer checking the closed record", " " + README_ROW_17_RECORD, "", 1, "docs: rows 11 and 17 of the runbook check the question's record"),
+        # the final review of the phase 2D branch (2026-11-13), S-F: John's check by hand of S4 in the same two rows, row 11's directory by its
+        # path, and section 7's bullet on the reset of a new topic
+        ("row 11 no longer checking that pause writes paused", " " + README_ROW_11_PAUSE, " |", 1,
+         "docs: rows 11 and 17 of the runbook check the question's record"),
+        ("row 11's directory left to be guessed", "`ls -A ~/.local/share/agent-deck/conductor/ingest-steward/questions` shows", "`ls -A` of that directory shows",
+         1, "docs: rows 11 and 17 of the runbook check the question's record"),
+        ("row 17 no longer checking that a fresh context keeps the pause", " " + README_ROW_17_PAUSE[0], "", 1,
+         "docs: rows 11 and 17 of the runbook check the question's record"),
+        ("row 17 no longer checking that resume removes paused", " " + README_ROW_17_PAUSE[1], " |", 1,
+         "docs: rows 11 and 17 of the runbook check the question's record"),
+        ("the reset's check by hand left out of section 7", README_RESET_BULLET + "\n", "", 1,
+         "docs: steward/README.md's section 7 says that no row runs the reset of a new topic"),
+        ("the reset's check by hand left without the pause before the close", "type `pause` before row 29's `close` in one weekly run, and leave",
+         "in one weekly run leave", 1, "docs: steward/README.md's section 7 says that no row runs the reset of a new topic"),
         ("day zero's records left under the real topic", '"$D/metrics" "$D/questions" ', '"$D/metrics" ', 1, "docs: the clean-up after day zero moves questions/"))
     for i, (what, old, new, count, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"readme-regression-{i}", name, old, new, count))
