@@ -6606,6 +6606,14 @@ def test_claude_md_gives_the_records_seventeen_keys(d):
 RECORD_MAX_BYTES = 16 * 1024
 RECORD_FAILURES = ("file", "json", "keys") + RECORD_KEYS  # every name a failure can have, in the order the checks are made: never a name read from the file
 RECORD_LINE_RE = re.compile(r"Q (?P<q>[a-z0-9][a-z0-9-]{0,40}-[1-9][0-9]{0,5})(?P<still> still open 4h)?: (?P<text>.+): (?P<opts>A .+)\?")
+RECORD_REPEATS = object()  # what record_object gives in place of an object that names a key twice
+
+
+def record_object(pairs):
+    """For json.loads's object_pairs_hook: the object that PAIRS, its keys and values in the order read, make, or RECORD_REPEATS when a key is there twice,
+    which json.loads by itself reads as the later value and says nothing of."""
+    keys = [key for key, _ in pairs]
+    return dict(pairs) if len(set(keys)) == len(keys) else RECORD_REPEATS
 
 
 def question_record_failure(raw, q_id, steward):
@@ -6614,7 +6622,11 @@ def question_record_failure(raw, q_id, steward):
     for text that is not one JSON object, `keys` for a set of keys that is not exactly the seventeen, then the first of RECORD_KEYS whose value fails. A check
     of one key against another, the file's name, the directory or the line fails as the key checked. Types are exact, so neither true nor 1.0 is the integer 1.
     The line is read as the gateway reads it: matched whole by RECORD_LINE_RE, its options split before each further letter, the letters running from A in
-    order and each with words. A key that the object repeats is read as json.loads reads it. Reads nothing but its arguments and raises nothing for any bytes."""
+    order and each with words; white space around the line is not taken off first, as the gateway's own parse of a pane line takes it off, since a record's
+    line is the line itself. A key that an object gives twice is refused, as the coordinator's ruling 15 has the gateway refuse one: `keys` for the record's
+    own keys, and the key that holds it for an object inside `options`, `default` or `closed`. `ask` and an option's `text` are compared with the line's
+    words once each run of white space is one space, and their ends are not trimmed: the contract's words say no more. An option's `text` is one line of at
+    most 300 characters, as `ask` is. Reads nothing but its arguments and raises nothing for any bytes."""
     def matches(pattern, v):
         return type(v) is str and re.fullmatch(pattern, v) is not None
 
@@ -6636,8 +6648,8 @@ def question_record_failure(raw, q_id, steward):
     def exactly(v, keys):  # an object of these keys and no other
         return type(v) is dict and set(v) == set(keys)
 
-    def squeezed(text):  # as `ask` is compared: each run of white space one space, the ends trimmed
-        return " ".join(text.split())
+    def squeezed(text):  # as `ask` is compared: each run of white space one space, and nothing trimmed from the ends
+        return re.sub(r"\s+", " ", text)
 
     if len(raw) > RECORD_MAX_BYTES:
         return "file"
@@ -6646,9 +6658,11 @@ def question_record_failure(raw, q_id, steward):
     except UnicodeDecodeError:
         return "file"
     try:
-        record = json.loads(text)
+        record = json.loads(text, object_pairs_hook=record_object)
     except (ValueError, RecursionError):  # RecursionError: brackets nested deeper than the parser goes
         record = None
+    if record is RECORD_REPEATS:  # one JSON object, whose keys are not each of the seventeen once
+        return "keys"
     if type(record) is not dict:
         return "json"
     if set(record) != set(RECORD_KEYS):
@@ -6669,7 +6683,7 @@ def question_record_failure(raw, q_id, steward):
         "ask": reads and one_line(record["ask"], 300) and squeezed(record["ask"]) == squeezed(asked["text"]),
         "options": type(options) is list and 2 <= len(options) <= 4 and len(options) == len(said) and all(
             exactly(option, ("letter", "text", "consequence")) and option["letter"] == letter
-            and type(option["text"]) is str and squeezed(option["text"]) == squeezed(words)
+            and one_line(option["text"], 300) and squeezed(option["text"]) == squeezed(words)
             and (option["consequence"] is None or one_line(option["consequence"], 300)) for option, (letter, words) in zip(options, said)),
         "recommended": record["recommended"] is None or record["recommended"] in letters,
         "default": default is None or (exactly(default, ("letter", "kind", "at")) and default["kind"] in ("hold", "wait", "skip")
@@ -6765,9 +6779,15 @@ def test_question_record_failure_names_the_first_field_that_fails(d):
         ("a line with two marks", [(("line",), RECORD_GOOD["line"] + "?")], "options"),
         ("an ask that is not the line's", [(("ask",), "HF org")], "ask"),
         ("an ask of 301 characters", [(("ask",), "x" * 301)], "ask"),
+        ("an ask with a space at each end", [(("ask",), " HF org for glm-5.3-fp8 ")], "ask"),
         ("an option the line lacks", [(("options",), RECORD_GOOD["options"] + [third])], "options"),
         ("letters out of order", [(("options", 1, "letter"), "C")], "options"),
         ("an option's words that are not the line's", [(("options", 1, "text"), "positron")], "options"),
+        ("an option's words with a space at each end", [(("options", 1, "text"), " positron-ai ")], "options"),
+        ("an option's words on two lines", [(("line",), RECORD_GOOD["line"].replace("B positron-ai", "B positron ai")),
+                                            (("options", 1, "text"), "positron\nai")], "options"),
+        ("an option's words of 301 characters", [(("line",), RECORD_GOOD["line"].replace("B positron-ai", "B positron ai")),
+                                                 (("options", 1, "text"), "positron" + " " * 291 + "ai")], "options"),
         ("an empty consequence", [(("options", 0, "consequence"), "")], "options"),
         ("a consequence of two lines", [(("options", 0, "consequence"), "a\nb")], "options"),
         ("a consequence of 301 characters", [(("options", 0, "consequence"), "x" * 301)], "options"),
@@ -6806,6 +6826,11 @@ def test_question_record_failure_names_the_first_field_that_fails(d):
               ("a JSON array", b"[]", "ingest-3", "conductor-ingest-steward", "json"),
               ("16 KiB of opening brackets, nested deeper than the parser goes", b"[" * RECORD_MAX_BYTES, "ingest-3", "conductor-ingest-steward", "json"),
               ("half a record", good[:40], "ingest-3", "conductor-ingest-steward", "json"),
+              ("a record that gives a key twice", good.replace(b'{"v": 1,', b'{"v": 2, "v": 1,', 1), "ingest-3", "conductor-ingest-steward", "keys"),
+              ("an option that gives a key twice", good.replace(b'{"letter": "A",', b'{"letter": "B", "letter": "A",', 1), "ingest-3",
+               "conductor-ingest-steward", "options"),
+              ("a default that gives a key twice", good.replace(b'"kind": "hold"', b'"kind": "start", "kind": "hold"', 1), "ingest-3",
+               "conductor-ingest-steward", "default"),
               ("a record under another question's file name", good, "ingest-4", "conductor-ingest-steward", "q"),
               ("a record in another steward's directory", good, "ingest-3", "conductor-nix-steward", "steward"))
     for what, raw, q_id, steward, expected in others:
@@ -6860,15 +6885,21 @@ RECORD_FAILS_PARAGRAPH = ("When that call fails, or its `jq` prints an error for
 def record_example(section):
     """The record that the example call of SECTION, section 9 of a CLAUDE.md, writes, as (the block's lines, the record): the one fenced block that holds a
     here-document, and the object its body gives with the mark put back on its line, as the call's jq does; ([], None) when there is not exactly one such
-    block, and (the lines, None) when its body is no JSON object with a text for its line."""
+    block, and (the lines, None) when its body is no JSON object with a text for its line, or gives a key twice at any depth, which jq would write as the
+    later value and the gateway refuses in a record."""
+    def repeats(value):  # whether an object anywhere in VALUE gave a key twice
+        if type(value) is dict:
+            return any(repeats(each) for each in value.values())
+        return value is RECORD_REPEATS or type(value) is list and any(repeats(each) for each in value)
+
     blocks = [part.splitlines() for fenced, part in fenced_parts(section) if fenced and "<<'EOF'" in part]
     if len(blocks) != 1:
         return [], None
     try:
-        record = json.loads("\n".join(blocks[0][3:-2]))
+        record = json.loads("\n".join(blocks[0][3:-2]), object_pairs_hook=record_object)
     except ValueError:
         return blocks[0], None
-    if type(record) is not dict or type(record.get("line")) is not str:
+    if type(record) is not dict or type(record.get("line")) is not str or repeats(record):
         return blocks[0], None
     return blocks[0], dict(record, line=record["line"] + "?")
 
@@ -7768,7 +7799,13 @@ def test_docs_checks_catch_each_pinned_regression(d):
          "When a question's line changes or it closes and no record of it is there, write none for it.",
          "docs: section 9 of CLAUDE.md keeps one record for each question"),
         ("a first record allowed after the opening turn", "A question gets its first record only in the turn that opens it: when", "When",
-         "docs: section 9 of CLAUDE.md keeps one record for each question"))
+         "docs: section 9 of CLAUDE.md keeps one record for each question"),
+        # The final review of the phase 2D branch (2026-11-13), S-E: the check that the example validates under C8.11 is the reason the validator is
+        # in this helper, so one regression names that check's own failure, which the entry above, named for a refusal, never did; and an example
+        # that gives a key twice is no example, since the coordinator's ruling 15 has the gateway refuse such a record
+        ("an example record that the validator refuses", "\"recommended\": \"A\",", "\"recommended\": \"C\",", "docs: the example's record validates"),
+        ("an example record that gives a key twice", "{\"v\": 1, \"q\": \"ingest-3\",", "{\"v\": 2, \"v\": 1, \"q\": \"ingest-3\",",
+         "docs: the example's record is the one this helper checks"))
     for i, (what, old, new, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"regression-{i}", "CLAUDE.md", old, new))
         ok(old in good and any(f.startswith(failure) for f in failures), f"docs: docs_checks catches {what} (got {without_question_marks(repr(failures))})")
