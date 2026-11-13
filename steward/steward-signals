@@ -6537,7 +6537,8 @@ def test_the_new_topics_reset_clears_the_records_and_nothing_else(d):
         write(os.path.join(where, "questions"), name, "{}\n")
     before, untouched = tree(where), tree(bare)
     for each in (where, bare):
-        argv = shlex.split(command[1].replace("<dir>", each)) if command else ["false"]
+        # split first, then put the directory in, word by word: a $TMPDIR with white space in it stays one word of the command
+        argv = [word.replace("<dir>", each) for word in shlex.split(command[1])] if command else ["false"]
         subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=120, check=False)  # the status is not read: with no questions/ it is not 0
     ok(command is not None and tree(where) - before == {os.path.join(where, "questions", name) for name in names},
        "docs: the reset's command, run on a conductor directory, removes every record and every temporary file under questions/, keeps the directory "
