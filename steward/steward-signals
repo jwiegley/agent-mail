@@ -6746,10 +6746,17 @@ def test_question_record_failure_names_the_first_field_that_fails(d):
         ("a channel that ends in a hyphen", [(("channel",), "ingest-")], "channel"),
         ("a stamp that names no real time", [(("opened",), "20261340T250000Z")], "opened"),
         ("a stamp with a fraction", [(("opened",), "20261102T181000.000000Z")], "opened"),
+        ("a stamp of fifteen characters", [(("opened",), "2026112T181000Z")], "opened"),
         ("a line without its mark", [(("line",), RECORD_GOOD["line"][:-1])], "line"),
         ("another question's line", [(("line",), RECORD_GOOD["line"].replace("ingest-3", "ingest-4"))], "line"),
         ("a line of 121 characters", long_line(98), "line"),
         ("a line with a tab", [(("line",), RECORD_GOOD["line"].replace("HF org", "HF\torg"))], "line"),
+        ("a line with a line separator, U+2028", [(("line",), RECORD_GOOD["line"].replace("HF org", "HF" + chr(0x2028) + "org"))], "line"),
+        ("a line with a next-line control, U+0085", [(("line",), RECORD_GOOD["line"].replace("HF org", "HF" + chr(0x85) + "org"))], "line"),
+        ("a line whose letters skip one", [(("line",), "Q ingest-3: HF org: A a, C c?"), (("ask",), "HF org"), (("options", 0, "text"), "a"),
+                                           (("options", 1, "letter"), "C"), (("options", 1, "text"), "c")], "line"),
+        ("a line whose second option has no words", [(("line",), "Q ingest-3: HF org: A a, B ?"), (("ask",), "HF org"), (("options", 0, "text"), "a"),
+                                                     (("options", 1, "text"), "")], "line"),
         ("a line with two marks", [(("line",), RECORD_GOOD["line"] + "?")], "options"),
         ("an ask that is not the line's", [(("ask",), "HF org")], "ask"),
         ("an ask of 301 characters", [(("ask",), "x" * 301)], "ask"),
@@ -6778,6 +6785,8 @@ def test_question_record_failure_names_the_first_field_that_fails(d):
         ("closed filled while open", [(("closed",), RECORD_CLOSED)], "closed"),
         ("closed empty while closed", [(("state",), "closed")], "closed"),
         ("John's answer with no letter", closed(letter=None), "closed"),
+        ("John's answer with a letter the line lacks", closed(letter="C"), "closed"),
+        ("a default that closes on a letter the line lacks", closed(how="default", letter="C"), "closed"),
         ("a drop with a letter", closed(how="drop"), "closed"),
         ("a decision that is no D-n", closed(decision="D-0"), "closed"),
         ("a how outside the three", closed(how="steward"), "closed"),
@@ -6790,12 +6799,27 @@ def test_question_record_failure_names_the_first_field_that_fails(d):
               ("a file of 16 KiB that is no JSON", b" " * RECORD_MAX_BYTES, "ingest-3", "conductor-ingest-steward", "json"),
               ("a file that is not UTF-8", b"\xff" + good, "ingest-3", "conductor-ingest-steward", "file"),
               ("a JSON array", b"[]", "ingest-3", "conductor-ingest-steward", "json"),
+              ("16 KiB of opening brackets, nested deeper than the parser goes", b"[" * RECORD_MAX_BYTES, "ingest-3", "conductor-ingest-steward", "json"),
               ("half a record", good[:40], "ingest-3", "conductor-ingest-steward", "json"),
               ("a record under another question's file name", good, "ingest-4", "conductor-ingest-steward", "q"),
               ("a record in another steward's directory", good, "ingest-3", "conductor-nix-steward", "steward"))
     for what, raw, q_id, steward, expected in others:
         found = question_record_failure(raw, q_id, steward)
         ok(found == expected, f"docs: question_record_failure gives {expected} for {what} (got {found})")
+    # How deep the parser goes before it raises RecursionError is the interpreter's own: Python 3.14 reads 16 KiB of brackets to their end and refuses
+    # them as no JSON, where an earlier one gives up at about a thousand. So the vector above is `json` on both, and this check gives the parser's refusal
+    # by hand, so that the reading of it is checked on every interpreter.
+    def too_deep(*args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    loads, json.loads = json.loads, too_deep
+    try:
+        found = question_record_failure(good, "ingest-3", "conductor-ingest-steward")
+    except RecursionError:
+        found = "an error raised"
+    finally:
+        json.loads = loads
+    ok(found == "json", f"docs: question_record_failure gives json, and raises nothing, when the parser gives up on brackets nested too deep (got {found})")
     ok(RECORD_FAILURES == ("file", "json", "keys") + RECORD_KEYS and RECORD_MAX_BYTES == 16 * 1024,
        "docs: the names a failure can have are the contracts' fixed list, file, json, keys and the seventeen keys in the table's order, and the cap is 16 KiB")
     limit = int(re.search(r"keep it under ([0-9]+)", QUESTION_LENGTH_SENTENCES[0])[1])
