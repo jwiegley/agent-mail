@@ -6587,6 +6587,204 @@ def test_claude_md_gives_the_records_seventeen_keys(d):
        "docs: the pinned rows name the seventeen keys of the agent inbox contracts' C8.11, each once and in the table's order")
 
 
+# The self-test's own reading of the agent inbox contracts' C8.11, which bounds the record that a steward keeps of each question. The gateway's validation is the
+# check on what a steward writes: no command of the helper calls this.
+RECORD_MAX_BYTES = 16 * 1024
+RECORD_FAILURES = ("file", "json", "keys") + RECORD_KEYS  # every name a failure can have, in the order the checks are made: never a name read from the file
+RECORD_LINE_RE = re.compile(r"Q (?P<q>[a-z0-9][a-z0-9-]{0,40}-[1-9][0-9]{0,5})(?P<still> still open 4h)?: (?P<text>.+): (?P<opts>A .+)\?")
+
+
+def question_record_failure(raw, q_id, steward):
+    """None when RAW, the bytes of the file questions/<Q_ID>.json in the directory of the steward whose session title is STEWARD, is a record that C8.11 takes,
+    else the name of the first field that fails, one of RECORD_FAILURES: `file` for more than RECORD_MAX_BYTES bytes or for bytes that are not UTF-8, `json`
+    for text that is not one JSON object, `keys` for a set of keys that is not exactly the seventeen, then the first of RECORD_KEYS whose value fails. A check
+    of one key against another, the file's name, the directory or the line fails as the key checked. Types are exact, so neither true nor 1.0 is the integer 1.
+    The line is read as the gateway reads it: matched whole by RECORD_LINE_RE, its options split before each further letter, the letters running from A in
+    order and each with words. A key that the object repeats is read as json.loads reads it. Reads nothing but its arguments and raises nothing for any bytes."""
+    def matches(pattern, v):
+        return type(v) is str and re.fullmatch(pattern, v) is not None
+
+    def one_line(v, most):  # 1 to MOST characters with no line break, no tab and no other control character
+        return matches(r"[^\x00-\x1f\x7f-\x9f\u2028\u2029]+", v) and len(v) <= most
+
+    def stamp(v):  # YYYYMMDDTHHMMSSZ, and a real time
+        if not matches(r"[0-9]{8}T[0-9]{6}Z", v):
+            return False
+        try:
+            datetime.datetime.strptime(v, "%Y%m%dT%H%M%SZ")
+        except ValueError:
+            return False
+        return True
+
+    def spaceless(v, most):  # 1 to MOST characters with no white space
+        return type(v) is str and 1 <= len(v) <= most and not any(c.isspace() for c in v)
+
+    def exactly(v, keys):  # an object of these keys and no other
+        return type(v) is dict and set(v) == set(keys)
+
+    def squeezed(text):  # as `ask` is compared: each run of white space one space, the ends trimmed
+        return " ".join(text.split())
+
+    if len(raw) > RECORD_MAX_BYTES:
+        return "file"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "file"
+    try:
+        record = json.loads(text)
+    except (ValueError, RecursionError):  # RecursionError: brackets nested deeper than the parser goes
+        record = None
+    if type(record) is not dict:
+        return "json"
+    if set(record) != set(RECORD_KEYS):
+        return "keys"
+    asked = RECORD_LINE_RE.fullmatch(record["line"]) if one_line(record["line"], 120) else None
+    said = [(part[0], part[2:].strip()) for part in re.split(r", (?=[B-D] )", asked["opts"])] if asked else []  # the line's options: (letter, words)
+    letters = [letter for letter, _ in said]
+    reads = asked is not None and letters == list("ABCD"[:len(said)]) and all(words for _, words in said)
+    channel, options, default, blocks, asked_by, refs = (record[key] for key in ("channel", "options", "default", "blocks", "asked_by", "refs"))
+    state, closed = record["state"], record["closed"]
+    passes = {
+        "v": type(record["v"]) is int and record["v"] == 1,
+        "q": matches(r"[a-z0-9][a-z0-9-]{0,40}-[1-9][0-9]{0,5}", record["q"]) and record["q"] == q_id,
+        "steward": type(record["steward"]) is str and record["steward"] == steward,
+        "channel": matches(r"[a-z0-9](?:[a-z0-9.]|-(?!-))*", channel) and len(channel) <= 64 and not channel.endswith("-"),
+        "opened": stamp(record["opened"]),
+        "line": reads and asked["q"] == record["q"],
+        "ask": reads and one_line(record["ask"], 300) and squeezed(record["ask"]) == squeezed(asked["text"]),
+        "options": type(options) is list and 2 <= len(options) <= 4 and len(options) == len(said) and all(
+            exactly(option, ("letter", "text", "consequence")) and option["letter"] == letter
+            and type(option["text"]) is str and squeezed(option["text"]) == squeezed(words)
+            and (option["consequence"] is None or one_line(option["consequence"], 300)) for option, (letter, words) in zip(options, said)),
+        "recommended": record["recommended"] is None or record["recommended"] in letters,
+        "default": default is None or (exactly(default, ("letter", "kind", "at")) and default["kind"] in ("hold", "wait", "skip")
+                                       and (default["letter"] is None or default["letter"] in letters) and (default["at"] is None or stamp(default["at"]))),
+        "blocks": type(blocks) is list and len(blocks) <= 20 and all(spaceless(slug, 64) and "|" not in slug for slug in blocks),
+        "protected": type(record["protected"]) is bool,
+        "time_sensitive": type(record["time_sensitive"]) is bool,
+        "asked_by": asked_by is None or (spaceless(asked_by, 64) and "|" not in asked_by),
+        "refs": type(refs) is list and len(refs) <= 10 and all(spaceless(ref, 128) for ref in refs),
+        "state": state in ("open", "closed"),
+        "closed": closed is None if state == "open" else (
+            exactly(closed, ("at", "how", "letter", "decision")) and stamp(closed["at"]) and matches(r"D-[1-9][0-9]{0,5}", closed["decision"])
+            and (closed["how"] == "john" and closed["letter"] in letters or closed["how"] == "default" and (closed["letter"] is None or closed["letter"] in letters)
+                 or closed["how"] == "drop" and closed["letter"] is None))}
+    return next((key for key in RECORD_KEYS if not passes[key]), None)
+
+
+RECORD_GOOD = {"v": 1, "q": "ingest-3", "steward": "conductor-ingest-steward", "channel": "ingest", "opened": "20261102T181000Z",
+               "line": "Q ingest-3: HF org for glm-5.3-fp8: A positron-internal, B positron-ai?", "ask": "HF org for glm-5.3-fp8",
+               "options": [{"letter": "A", "text": "positron-internal", "consequence": "the upload stays private to the org"},
+                           {"letter": "B", "text": "positron-ai", "consequence": "the upload is public at once"}],
+               "recommended": "A", "default": {"letter": None, "kind": "hold", "at": "20261103T020000Z"}, "blocks": ["glm53-fp8"],
+               "protected": True, "time_sensitive": False, "asked_by": "glm-5.2",
+               "refs": ["ingest_20261102T180200.120554Z_from-glm-5.2_0aa3b9d8"], "state": "open", "closed": None}
+RECORD_CLOSED = {"at": "20261102T204000Z", "how": "john", "letter": "A", "decision": "D-2"}
+DROP = object()  # in an edit of record_with, removes the key instead of setting it
+
+
+def record_with(edits):
+    """A deep copy of RECORD_GOOD with EDITS made in order: each is (path, value), the path a tuple of keys and indexes into the record, and the value
+    what to put there, or DROP to remove that key."""
+    record = json.loads(json.dumps(RECORD_GOOD))
+    for path, value in edits:
+        at = record
+        for step in path[:-1]:
+            at = at[step]
+        if value is DROP:
+            del at[path[-1]]
+        else:
+            at[path[-1]] = value
+    return record
+
+
+def test_question_record_failure_names_the_first_field_that_fails(d):
+    closed = lambda **over: [(("state",), "closed"), (("closed",), {**RECORD_CLOSED, **over})]
+    long_line = lambda n: [(("line",), "Q ingest-3: " + "x" * n + ": A y, B z?"), (("ask",), "x" * n), (("options", 0, "text"), "y"), (("options", 1, "text"), "z")]
+    third = {"letter": "C", "text": "neither", "consequence": None}
+    vectors = (  # (what, the edits, the field that fails or None)
+        ("the example's record", [], None),
+        ("its 4-hour line", [(("line",), "Q ingest-3 still open 4h: HF org for glm-5.3-fp8: A positron-internal, B positron-ai?")], None),
+        ("an ask with runs of spaces", [(("ask",), "HF  org for   glm-5.3-fp8")], None),
+        ("a text that holds a colon and A", [(("line",), "Q ingest-3: pick: A or B: A x, B y?"), (("ask",), "pick: A or B"), (("options", 0, "text"), "x"),
+                                             (("options", 1, "text"), "y")], None),
+        ("a line of 120 characters", long_line(97), None),
+        ("three options", [(("line",), "Q ingest-3: HF org: A positron-internal, B positron-ai, C neither?"), (("ask",), "HF org"),
+                           (("options",), RECORD_GOOD["options"] + [third])], None),
+        ("no consequence", [(("options", 0, "consequence"), None)], None),
+        ("no recommendation", [(("recommended",), None)], None),
+        ("no default", [(("default",), None)], None),
+        ("the steward's own question", [(("asked_by",), None)], None),
+        ("twenty blocked items", [(("blocks",), [f"item-{i}" for i in range(20)])], None),
+        ("closed by John's answer", closed(), None),
+        ("closed by a drop", closed(how="drop", letter=None), None),
+        ("closed by a default that amounts to no option", closed(how="default", letter=None), None),
+        ("closed by a default that amounts to B", closed(how="default", letter="B"), None),
+        ("a key missing", [(("refs",), DROP)], "keys"),
+        ("a key outside the seventeen", [(("note",), "x")], "keys"),
+        ("v as true", [(("v",), True)], "v"),
+        ("v as 2", [(("v",), 2)], "v"),
+        ("v as 1.0", [(("v",), 1.0)], "v"),
+        ("a channel with its plus", [(("channel",), "+ingest")], "channel"),
+        ("a channel that ends in a hyphen", [(("channel",), "ingest-")], "channel"),
+        ("a stamp that names no real time", [(("opened",), "20261340T250000Z")], "opened"),
+        ("a stamp with a fraction", [(("opened",), "20261102T181000.000000Z")], "opened"),
+        ("a line without its mark", [(("line",), RECORD_GOOD["line"][:-1])], "line"),
+        ("another question's line", [(("line",), RECORD_GOOD["line"].replace("ingest-3", "ingest-4"))], "line"),
+        ("a line of 121 characters", long_line(98), "line"),
+        ("a line with a tab", [(("line",), RECORD_GOOD["line"].replace("HF org", "HF\torg"))], "line"),
+        ("a line with two marks", [(("line",), RECORD_GOOD["line"] + "?")], "options"),
+        ("an ask that is not the line's", [(("ask",), "HF org")], "ask"),
+        ("an ask of 301 characters", [(("ask",), "x" * 301)], "ask"),
+        ("an option the line lacks", [(("options",), RECORD_GOOD["options"] + [third])], "options"),
+        ("letters out of order", [(("options", 1, "letter"), "C")], "options"),
+        ("an option's words that are not the line's", [(("options", 1, "text"), "positron")], "options"),
+        ("an empty consequence", [(("options", 0, "consequence"), "")], "options"),
+        ("a consequence of two lines", [(("options", 0, "consequence"), "a\nb")], "options"),
+        ("a consequence of 301 characters", [(("options", 0, "consequence"), "x" * 301)], "options"),
+        ("a fourth key in an option", [(("options", 0, "note"), "x")], "options"),
+        ("a recommendation outside the letters", [(("recommended",), "C")], "recommended"),
+        ("a default that starts work", [(("default", "kind"), "start")], "default"),
+        ("a default's letter outside the letters", [(("default", "letter"), "C")], "default"),
+        ("a default's deadline in words", [(("default", "at"), "17:00Z")], "default"),
+        ("a default without its at", [(("default", "at"), DROP)], "default"),
+        ("twenty-one blocked items", [(("blocks",), [f"item-{i}" for i in range(21)])], "blocks"),
+        ("a slug with a bar", [(("blocks",), ["a|b"])], "blocks"),
+        ("a slug with a space", [(("blocks",), ["a b"])], "blocks"),
+        ("an empty slug", [(("blocks",), [""])], "blocks"),
+        ("protected as a word", [(("protected",), "yes")], "protected"),
+        ("time_sensitive as a number", [(("time_sensitive",), 1)], "time_sensitive"),
+        ("an asker with a space", [(("asked_by",), "glm 5.2")], "asked_by"),
+        ("eleven refs", [(("refs",), [f"ref-{i}" for i in range(11)])], "refs"),
+        ("a ref of 129 characters", [(("refs",), ["x" * 129])], "refs"),
+        ("a state outside the two", [(("state",), "done")], "state"),
+        ("closed filled while open", [(("closed",), RECORD_CLOSED)], "closed"),
+        ("closed empty while closed", [(("state",), "closed")], "closed"),
+        ("John's answer with no letter", closed(letter=None), "closed"),
+        ("a drop with a letter", closed(how="drop"), "closed"),
+        ("a decision that is no D-n", closed(decision="D-0"), "closed"),
+        ("a how outside the three", closed(how="steward"), "closed"),
+        ("a closing time in words", closed(at="20:40Z"), "closed"))
+    for what, edits, expected in vectors:
+        found = question_record_failure(json.dumps(record_with(edits)).encode(), "ingest-3", "conductor-ingest-steward")
+        ok(found == expected, f"docs: question_record_failure gives {expected} for {what} (got {found})")
+    good = json.dumps(RECORD_GOOD).encode()
+    others = (("a file of 16 KiB and one byte", b" " * (RECORD_MAX_BYTES + 1), "ingest-3", "conductor-ingest-steward", "file"),
+              ("a file of 16 KiB that is no JSON", b" " * RECORD_MAX_BYTES, "ingest-3", "conductor-ingest-steward", "json"),
+              ("a file that is not UTF-8", b"\xff" + good, "ingest-3", "conductor-ingest-steward", "file"),
+              ("a JSON array", b"[]", "ingest-3", "conductor-ingest-steward", "json"),
+              ("half a record", good[:40], "ingest-3", "conductor-ingest-steward", "json"),
+              ("a record under another question's file name", good, "ingest-4", "conductor-ingest-steward", "q"),
+              ("a record in another steward's directory", good, "ingest-3", "conductor-nix-steward", "steward"))
+    for what, raw, q_id, steward, expected in others:
+        found = question_record_failure(raw, q_id, steward)
+        ok(found == expected, f"docs: question_record_failure gives {expected} for {what} (got {found})")
+    ok(RECORD_FAILURES == ("file", "json", "keys") + RECORD_KEYS and RECORD_MAX_BYTES == 16 * 1024,
+       "docs: the names a failure can have are the contracts' fixed list, file, json, keys and the seventeen keys in the table's order, and the cap is 16 KiB")
+
+
+
 def test_shared_and_heartbeat(d):
     s = read(os.path.join(REPO, "steward", "SHARED.md")); h = read(os.path.join(REPO, "steward", "HEARTBEAT_RULES.md"))
     ok("own CLAUDE.md governs" in s and "auto-respond" in s and "never" in s.lower(), "docs: SHARED.md defers and forbids")
@@ -7739,6 +7937,7 @@ def section_docs(d):
     test_docs_checks_accept_the_never_clauses_they_describe(d)
     test_docs_checks_keeps_to_its_limits(d)
     test_the_new_topics_reset_clears_the_records_and_nothing_else(d)
+    test_question_record_failure_names_the_first_field_that_fails(d)
     test_the_name_grammar_agrees_in_its_two_copies(d)
     test_the_grammar_check_catches_each_copy_that_drifts(d)
 
