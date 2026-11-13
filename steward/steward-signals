@@ -5972,9 +5972,11 @@ START_REOPEN_SENTENCE = "Then remove `closed` from steward-state.json if a close
 # deadline under an id the new topic reuses would have section 4 apply that default, mail DEFAULT <q-id> and record it in the DECISIONS.md that step 4 keeps;
 # and the nudges and offers per worker go, for a clean slate. nag, last_summary_post and last_digest stay.
 # S4 of the agent inbox design (contracts C8.5) adds paused, so that a new topic never begins paused.
+# S1 (contracts C8.11) adds the records under questions/, whose q-ids the new topic uses again.
 START_RESET_SENTENCE = ("If steward-state.json holds `closed`, then before anything else set `next_q` to 1 and `relays_suspended` to false, and remove the "
                         "nudges and offers per worker, the default deadlines, `paused`, `note_reminder_post`, `last_summary_date` and `topic_since`, which were the "
-                        "closed topic's, but "
+                        "closed topic's, and every file under `questions/` (`find <dir>/questions -type f -delete`, when the directory is there), since the new "
+                        "topic numbers its questions from 1 again, but "
                         "keep `closed` until step 3 has written TOPIC.md, so that your channel stays the one John named.")  # section 3's opening, after START_NAMING_SENTENCE
 START_FILES_STEP = ("4. Create `LEDGER.md` from the template in section 11, and create or keep `DECISIONS.md`, `done.md`, `log/` and `metrics/`, which a closed "
                     "topic leaves (section 14). If John seeded `BACKLOG.md`, each of its items becomes an `unclaimed` row.")
@@ -6488,6 +6490,60 @@ def test_claude_md_records_a_pause_in_its_state(d):
        "docs: section 3 of CLAUDE.md removes paused with the closed topic's other keys when a new topic starts, so that no topic begins paused")
 
 
+# S1 of the agent inbox design (contracts C8.11): a steward keeps one record for each question it opens, questions/<q-id>.json, which the agent inbox's
+# gateway reads for what the line cannot hold. The record is written whole to a temporary file and renamed in the closing Bash call that writes STATUS,
+# at the open, at the 4-hour line, at a stated change and at the close; it is never removed alone, and a question opened before the steward read this
+# text gets none: since a steward at a fresh context cannot tell when it first read the text, the rule it applies is that a question with no record
+# when its line changes or it closes gets none. The two paragraphs, the closing call's sentence and the row of the files are pinned whole.
+RECORD_PARAGRAPH = ("**The question record.** For each question you open, keep one record beside its Questions row, `<dir>/questions/<q-id>.json`, which "
+                    "the agent inbox reads for what the line cannot hold. It says in your own words what the detail above the line says, never a peer's "
+                    "subject or body. The line is still the page and the row is still what you act by: a record changes neither, nor the detail, the "
+                    "grammar or the relays.")
+RECORD_WRITE_PARAGRAPH = ("Write the record whole to `questions/.<q-id>.json.tmp` and rename it over `questions/<q-id>.json`, in the closing Bash call that "
+                          "writes STATUS (step 6 of section 4), so that a reader never meets half of one: in the turn that opens the question, in the turn "
+                          "that changes its line to the 4-hour form, in a turn that changes anything else the record states, and in the turn that closes "
+                          "the question, by John's answer, a drop or its default, with `state` `closed` and `closed` filled. Never remove a record by "
+                          "itself: section 3 removes them all when a new topic starts. A question that you opened before you first read this section has "
+                          "no record and gets none. When a question's line changes or it closes and no record of it is there, write none for it.")
+CLOSING_CALL_SENTENCE = ("Then, in one Bash call after the ledger edits, write `STATUS`, merge your keys into `steward-state.json` with `last_turn` set to "
+                         "now, run `steward-signals metrics`, and write the record of each question that this turn opened, changed or closed (sections 9, "
+                         "11 and 12).")
+RECORD_FILES_ROW = ("| `questions/<q-id>.json` | one record for each question you open, which the agent inbox reads | section 9: written whole and "
+                    "renamed into place, and all removed when a new topic starts (section 3) |")
+
+
+def test_claude_md_keeps_a_record_of_each_question(d):
+    t = claude_md()
+    found = [line for line in claude_section(t, 9).splitlines() if line.startswith(("**The question record.**", "Write the record whole"))]
+    ok(found == [RECORD_PARAGRAPH, RECORD_WRITE_PARAGRAPH],
+       "docs: section 9 of CLAUDE.md keeps one record for each question, written whole to a temporary file and renamed in the closing Bash call that "
+       f"writes STATUS, at the open, the 4-hour line, a stated change and the close, as pinned (got {without_question_marks(repr(found))})")
+    closing = [s for s in sentences(claude_section(t, 4)) if "one Bash call" in s]
+    ok(closing == [CLOSING_CALL_SENTENCE], "docs: step 6 of section 4 of CLAUDE.md writes each question record in the closing Bash call, as pinned")
+    rows = [line for line in claude_section(t, 11).splitlines() if line.startswith("| `questions/")]
+    ok(rows == [RECORD_FILES_ROW], "docs: section 11 of CLAUDE.md lists questions/<q-id>.json among the steward's files, as pinned")
+    reset = [s for s in sentences(claude_section(t, 3)) if "`questions/`" in s]
+    ok(reset == [START_RESET_SENTENCE],
+       "docs: section 3 of CLAUDE.md removes every file under questions/ when a new topic starts, since its questions are numbered from 1 again")
+
+
+def test_the_new_topics_reset_clears_the_records_and_nothing_else(d):
+    command = re.search(r"\(`(find <dir>/questions [^`]*)`, when the directory is there\)", START_RESET_SENTENCE)
+    where, bare = conductor_dir(d), conductor_dir(d)
+    names = ("ingest-1.json", "ingest-2.json", ".ingest-2.json.tmp")
+    os.mkdir(os.path.join(where, "questions"))
+    for name in names:
+        write(os.path.join(where, "questions"), name, "{}\n")
+    before, untouched = tree(where), tree(bare)
+    for each in (where, bare):
+        argv = shlex.split(command[1].replace("<dir>", each)) if command else ["false"]
+        subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=120, check=False)  # the status is not read: with no questions/ it is not 0
+    ok(command is not None and tree(where) - before == {os.path.join(where, "questions", name) for name in names},
+       "docs: the reset's command, run on a conductor directory, removes every record and every temporary file under questions/, keeps the directory "
+       "and touches nothing else")
+    ok(tree(bare) == untouched, "docs: on a conductor directory that has no questions/, the reset's command writes and removes nothing")
+
+
 def test_shared_and_heartbeat(d):
     s = read(os.path.join(REPO, "steward", "SHARED.md")); h = read(os.path.join(REPO, "steward", "HEARTBEAT_RULES.md"))
     ok("own CLAUDE.md governs" in s and "auto-respond" in s and "never" in s.lower(), "docs: SHARED.md defers and forbids")
@@ -6776,6 +6832,7 @@ DOCS_CHECKS = (test_claude_md, test_claude_md_headings_are_in_order, test_claude
                test_steward_text_gives_the_relay_label_as_pinned,
                test_claude_md_states_its_text_version,
                test_claude_md_records_a_pause_in_its_state,
+               test_claude_md_keeps_a_record_of_each_question,
                test_shared_and_heartbeat,
                test_shared_and_heartbeat_forbid_what_spec_6_4_lists_and_grant_nothing, test_shared_and_heartbeat_hold_exactly_their_pinned_sentences,
                test_worker_md, test_worker_md_matches_what_claude_md_files_and_sends, test_worker_md_keeps_its_checks_and_safety_sentences_as_pinned,
@@ -7226,7 +7283,30 @@ def test_docs_checks_catch_each_pinned_regression(d):
         ("paused left out of the state's keys", "`relays_suspended`, `paused`, `closed`, ", "`relays_suspended`, `closed`, ",
          "docs: section 11 of CLAUDE.md lists paused"),
         ("a new topic that begins paused", "the default deadlines, `paused`, `note_reminder_post`", "the default deadlines, `note_reminder_post`",
-         "docs: section 3 of CLAUDE.md removes paused"))
+         "docs: section 3 of CLAUDE.md removes paused"),
+        # Phase 2D of the agent inbox (contracts C8.11), S1: a record of each question, written whole to a temporary file and renamed in the closing Bash
+        # call that writes STATUS, at the open, the 4-hour line, a stated change and the close, never removed alone, none for a question opened before
+        # the text, in the steward's own words, listed among its files, and all removed when a new topic starts
+        ("a record written in place, with no temporary file", "whole to `questions/.<q-id>.json.tmp` and rename it over `questions/<q-id>.json`",
+         "to `questions/<q-id>.json`", "docs: section 9 of CLAUDE.md keeps one record for each question"),
+        ("a record written in a call of its own, apart from STATUS", ", in the closing Bash call that writes STATUS (step 6 of section 4),", ",",
+         "docs: section 9 of CLAUDE.md keeps one record for each question"),
+        ("a record left as it was at the 4-hour line", " in the turn that changes its line to the 4-hour form,", "",
+         "docs: section 9 of CLAUDE.md keeps one record for each question"),
+        ("a record left open at the close", ", and in the turn that closes the question, by John's answer, a drop or its default, with `state` `closed` and "
+         "`closed` filled", "", "docs: section 9 of CLAUDE.md keeps one record for each question"),
+        ("a record removed when its question closes", "Never remove a record by itself: section 3 removes them all when a new topic starts.",
+         "Remove a record when its question closes.", "docs: section 9 of CLAUDE.md keeps one record for each question"),
+        ("a record made up for a question opened before the text", " A question that you opened before you first read this section has no record and gets none.",
+         "", "docs: section 9 of CLAUDE.md keeps one record for each question"),
+        ("a peer's words allowed in a record", " what the detail above the line says, never a peer's subject or body.", " what the detail above the line says.",
+         "docs: section 9 of CLAUDE.md keeps one record for each question"),
+        ("the closing call without the records", ", run `steward-signals metrics`, and write the record of each question that this turn opened, changed or "
+         "closed (sections 9, 11 and 12).", ", and run `steward-signals metrics` (sections 11 and 12).",
+         "docs: step 6 of section 4 of CLAUDE.md writes each question record"),
+        ("questions/ left out of the steward's files", RECORD_FILES_ROW + "\n", "", "docs: section 11 of CLAUDE.md lists questions/<q-id>.json"),
+        ("a new topic that keeps the closed topic's records", ", and every file under `questions/` (`find <dir>/questions -type f -delete`, when the directory "
+         "is there), since the new topic numbers its questions from 1 again", "", "docs: section 3 of CLAUDE.md removes every file under questions/"))
     for i, (what, old, new, failure) in enumerate(regressions):
         failures = docs_checks(checkout_with(d, f"regression-{i}", "CLAUDE.md", old, new))
         ok(old in good and any(f.startswith(failure) for f in failures), f"docs: docs_checks catches {what} (got {without_question_marks(repr(failures))})")
@@ -7597,6 +7677,7 @@ def section_docs(d):
     test_docs_checks_catch_each_regression_in_the_readme(d)
     test_docs_checks_accept_the_never_clauses_they_describe(d)
     test_docs_checks_keeps_to_its_limits(d)
+    test_the_new_topics_reset_clears_the_records_and_nothing_else(d)
     test_the_name_grammar_agrees_in_its_two_copies(d)
     test_the_grammar_check_catches_each_copy_that_drifts(d)
 
