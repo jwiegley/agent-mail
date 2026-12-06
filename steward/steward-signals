@@ -19,7 +19,9 @@ name that is not an agent-mail name or is listed twice, or a member with no host
 letters, digits, dots and hyphens starting with a letter or a digit, at most 64 characters, is refused with the name
 shown; so is a table whose header is not name | host | harness, a row after the end of the table under the heading (a
 blank line inside the table, or a second table), a second such heading, and a file with none. Each member's agent-deck
-row comes from one read-only listing for each host; a host that does not answer leaves its members unknown, never stopped.
+row comes from a local read-only listing, or one qualified listing per permitted remote. STEWARD_REMOTE_HOSTS is the operator's
+space-separated list of exact Agent Deck remote names. Unset or empty means no remote calls; a roster entry is not permission.
+A host not permitted or not answering leaves its members unknown, never stopped.
 
 The census lists names and ctimes only: the message files named in the mailbox's top level and in +CHANNEL/, never a message's text.
 A file counts only as agent-mail's reader counts it: a regular file, not a symlink or a directory, whose whole name is a message's,
@@ -35,7 +37,7 @@ end of the member's last response (`session output NAME --max-tokens 200`, in te
 when its last non-empty line, less the footer agent-deck puts after a response it cut to the cap, ends with a question mark, no when it does not.
 The rule is literal: a question followed by its options, or wrapped in emphasis or quotes, reads no, so the steward takes no and unknown alike as
 no evidence of a question, never as proof that the member is not waiting on John. The probe prints that word, or unknown, and nothing else. Only a
-member on hera is asked, since no output command for a remote member is verified. Unknown too are a member on another host, one that TOPIC.md does
+member on the steward's own host is asked; no remote output command is used. Unknown too are a member on another host, one that TOPIC.md does
 not list, a command that fails or does not finish in 20 seconds, a cut response whose footer is not the one agent-deck 1.16.34 writes (the seam line
 of the cut is there, but the last line is not that footer, so where the response ends cannot be told), and a title that two sessions hold, which
 agent-deck refuses, so that the wrong session is never read. A TOPIC.md that cannot be read is refused instead: status 2, a reason on stderr and
@@ -52,7 +54,7 @@ never missing. A file that is not a JSON object is kept as YYYY-MM-DD.json.bad a
 
 The signals command is the one call the steward makes at the start of a turn. It reads TOPIC.md, POLICY.md (so that a policy the steward could not follow is
 refused before it acts), SENT.log, NOTES.log and steward-state.json in the conductor directory, lists the mailbox and +CHANNEL, reads the mtimes of the member
-records, asks agent-deck once for each host, and prints one table: a row for each member, in roster order, with its host, its harness, agent-deck's status,
+records, asks agent-deck once for each permitted host, and prints one table: a row for each member, in roster order, with its host, its harness, agent-deck's status,
 substate and background work, the age of its last activity, its unread direct mail with the age of the oldest, and the age of its member record (never for a
 member with none). A member whose host could not be listed is unknown in each agent-deck column; one its host's listing does not hold is not in
 agent-deck, an archived one is archived, and a listed one with no status that can be read is unknown. Then come the exceptions (each NUDGE of the steward's
@@ -145,7 +147,7 @@ SHOWN_CHARS = 40  # how much of a value or key from POLICY.md, or a name from TO
 TIME_RE = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9.]|-(?!-))*")  # agent-mail's NAME_PAT; see grammatical
 HOST_RE = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")  # a host in TOPIC.md: never a hyphen first, so agent-deck never takes it for a flag, and at most 64 characters, as a name is
-HERA = "hera"  # the host that agent-deck answers for when it is run without a remote: its list and its session output
+REMOTE_HOSTS_ENV = "STEWARD_REMOTE_HOSTS"  # operator-granted remote listing names, never inferred from the roster
 BACKGROUND_SUBSTATES = ("background-work", "watching")  # the substates agent-deck gives a session whose pane shows background work
 SHELL_WORDS = ("sleep", "watch", "sh -c", "bash -c", "tail", "shell")  # in a background task's text they mark a shell command
 # A message file's name: agent-mail's MSG_RE, with groups for the recipient, the stamp and the sender, and none for the hex tail. The
@@ -430,11 +432,12 @@ def row_rank(session):
     return live, utc_of(session.get("last_activity_at")) or ""
 
 
-def deck_rows(run, members, hera_host=HERA):
+def deck_rows(run, members):
     """The agent-deck row of each member, by name: dict(status, substate, bg, last_activity, archived, listed, host_ok).
     RUN(argv) returns (stdout, returncode) and should not raise; a host whose RUN raises is one that does not answer.
-    The rows are keyed host by host, not in roster order. Members on HERA_HOST are read from `agent-deck list
-    --json`, the others from `agent-deck remote sessions HOST --json --with-errors`, one call for each host, and
+    The rows are keyed host by host, not in roster order. Local members are read from `agent-deck list --json`.
+    Only hosts explicitly named in STEWARD_REMOTE_HOSTS get `agent-deck remote sessions HOST --json --with-errors`.
+    An unapproved remote is unknown without a call. Per permitted host, one listing is obtained and
     matched to rows by title, exactly; of several rows with one title the best by row_rank is read. listed is True
     for a member whose title its host's listing holds, whatever else the row says. A member the listing does not hold
     has listed False, host_ok true and every other field None; a host that does not answer (see deck_sessions), or
@@ -442,12 +445,15 @@ def deck_rows(run, members, hera_host=HERA):
     host is never read as stopped or missing members. A field a row lacks or holds in the wrong form is None, or "unknown" for
     bg; nothing raises."""
     rows = {}
+    local = short_host()
+    remotes = set(os.environ.get(REMOTE_HOSTS_ENV, "").split())
     for host in dict.fromkeys(m.host for m in members):  # each host once, in roster order
-        if host == hera_host:
-            argv = ["agent-deck", "list", "--json"]
+        if host and host == local:
+            sessions = deck_sessions(run, ["agent-deck", "list", "--json"])
+        elif host in remotes and HOST_RE.fullmatch(host):
+            sessions = deck_sessions(run, ["agent-deck", "remote", "sessions", host, "--json", "--with-errors"])
         else:
-            argv = ["agent-deck", "remote", "sessions", host, "--json", "--with-errors"]
-        sessions = deck_sessions(run, argv) if host else None  # with no host name, agent-deck would answer for every remote
+            sessions = None  # never try an unqualified remote or substitute the local listing
         by_title = {}
         for session in sessions or []:
             title = session.get("title")
@@ -674,15 +680,15 @@ def census(entries, members, steward, sent, notes, nudge_ids, now):
 
 def probe(run, name, host):
     """Whether the member NAME, on the host HOST, is waiting on John: True when its last response ends with a question, False when it does not,
-    None when that cannot be told. RUN(argv) is the runner of deck_rows. Only a member on hera is asked, since no output command for a remote member
-    is verified, and only by a name that agent-mail could have given it, so that agent-deck never takes the name for a flag or, when it is empty, for
+    None when that cannot be told. RUN(argv) is the runner of deck_rows. Only a member on this host is asked, regardless of permission to list a remote,
+    and only by a name that agent-mail could have given it, so that agent-deck never takes the name for a flag or, when it is empty, for
     the caller's own session. The command is the text form of `agent-deck session output NAME --max-tokens 200`; -q would ignore the cap. Its text
     is reduced here: with the ANSI escape sequences stripped, the last non-empty line decides, less the footer that agent-deck puts after a response
     it cut to the cap (a response over 200 tokens, about 800 bytes, is cut to its head and its tail around a seam, so the footer would otherwise be
     its last line). A cut response, one with the seam line of agent-deck in it, whose last line is not that footer is None: where it ends cannot be
     told. None of the text is kept or printed. A command that fails (any status but 0, the negative one that a signal gives included), or a run that
     raises, is None."""
-    if host != HERA or not grammatical(name):
+    if not host or host != short_host() or not grammatical(name):
         return None
     try:
         out, code = run(["agent-deck", "session", "output", name, "--max-tokens", "200"])
@@ -937,7 +943,7 @@ def utc_stamp(epoch):
 
 def compact_age(seconds):
     """SECONDS as the signals table shows an age: whole minutes under an hour (0m under a minute), whole hours under a day, else whole days, each rounded down,
-    with a minus sign before an age of a minute or more in the future, which a clock ahead of hera's gives."""
+    with a minus sign before an age of a minute or more in the future, which a clock ahead of the steward's gives."""
     sign, size = ("-", -seconds) if seconds <= -60 else ("", max(seconds, 0))
     for unit, span in (("d", 86400), ("h", 3600)):
         if size >= span:
@@ -983,7 +989,7 @@ def posts_after(entries, channel, steward, since, now):
     (SINCE, NOW], epoch seconds, with no lower bound when SINCE is None. A post is a file in +CHANNEL named for CHANNEL, as agent-mail counts a channel's
     posts, so a misfiled one is not counted, and the steward's own posts are not, since the count tells the steward what others posted. A post is never
     here before it arrives, so its arrival counts it once: one stamped before SINCE that arrived after it counts by its arrival, and one stamped ahead of
-    hera's clock counts at its arrival and never again. The stamp and the mtime play no part. The count is advisory: a file synced again under a new
+    the steward's clock counts at its arrival and never again. The stamp and the mtime play no part. The count is advisory: a file synced again under a new
     inode counts once more, as does one whose ctime another change of its metadata moves."""
     return sum(e.dir == "channel" and e.to == channel and e.sender != steward and (since is None or e.ctime > since) and e.ctime <= now for e in entries)
 
@@ -1870,10 +1876,24 @@ def isolated(fn):
         os.environ.update(saved)
 
 
+@contextlib.contextmanager
+def fixture_host(hostname, remotes=None):
+    """Model the host and its remote listing grants without using the machine running the self-test."""
+    from unittest.mock import patch
+    with patch.object(socket, "gethostname", return_value=hostname), patch.dict(os.environ):
+        if remotes is None:
+            os.environ.pop(REMOTE_HOSTS_ENV, None)
+        else:
+            os.environ[REMOTE_HOSTS_ENV] = remotes
+        yield
+
+
 def run_section(name):
     """Run the section NAME isolated, and return the number of checks it passed."""
     before = CHECKS
-    isolated(SECTIONS[name])
+    # The original recorded listings and roster fixtures describe this topology, not the test machine.
+    with fixture_host("Hera.example", "andoria-08 delphi-3bd4"):
+        isolated(SECTIONS[name])
     return CHECKS - before
 
 
@@ -2455,11 +2475,35 @@ def test_one_call_per_host(d):
                 ["agent-deck", "remote", "sessions", "delphi-3bd4", "--json", "--with-errors"]]
     ok(sorted(run.calls) == sorted(expected), "deck: one call for each host, with the command lines that were run for real")
     run = fake_run({"list": '[{"title":"athena","status":"idle"}]'})
-    ok(deck_rows(run, [Member("athena", "athena", "claude")], hera_host="athena")["athena"]["status"] == "idle" and run.calls == [["agent-deck", "list", "--json"]], "deck: hera_host names the host that agent-deck list answers for")
+    with fixture_host("Athena.example"):
+        ok(deck_rows(run, [Member("athena", "athena", "claude")])["athena"]["status"] == "idle" and run.calls == [["agent-deck", "list", "--json"]], "deck: an alternate local hostname selects the bare listing")
     run = fake_run({})
     ok(deck_rows(run, []) == {} and run.calls == [], "deck: no members, no calls")
     rows = deck_rows(run, [Member("omlx", "", "pi")])
     ok(run.calls == [] and rows["omlx"] == {**NO_FIELDS, "host_ok": False}, "deck: a member with no host is unknown without a call, since agent-deck answers an empty remote name for every remote")
+
+
+def test_portable_routing(d):
+    members = [Member("here", "titan", "claude"), Member("peer", "hera", "pi"), Member("other", "elsewhere", "pi")]
+    answers = {"list": '[{"title":"here","status":"waiting"},{"title":"peer","status":"stopped"}]',
+               "remote hera": '{"sessions":[{"title":"peer","status":"running"}],"errors":[]}',
+               "remote elsewhere": '{"sessions":[],"errors":["offline"]}', "session output": "Done.\n"}
+    for grant in (None, "", "*", "her"):
+        with fixture_host("TiTaN.example", grant):
+            run = fake_run(answers)
+            rows = deck_rows(run, members)
+            ok(rows["here"]["status"] == "waiting" and rows["peer"] == rows["other"] == {**NO_FIELDS, "host_ok": False},
+               "deck: a remote with no exact grant is unknown even if a stopped row shares its title locally")
+            ok(probe(run, "peer", "hera") is None and run.calls == [["agent-deck", "list", "--json"]], "deck: no remote command or remote-member output probe")
+            ok(probe(run, "here", "titan") is False and run.calls[-1] == ["agent-deck", "session", "output", "here", "--max-tokens", "200"], "probe: local member on a non-Hera host")
+    # A different installation that permits these two remotes; fake listings only, never an SSH connection.
+    with fixture_host("clio", "hera elsewhere"):
+        run = fake_run(answers)
+        rows = deck_rows(run, members)
+        ok(rows["peer"]["status"] == "running" and rows["other"] == {**NO_FIELDS, "host_ok": False} and not rows["here"]["host_ok"],
+           "deck: approved Hera is remote, a failed second remote and a non-permitted host stay unknown")
+        ok(probe(run, "peer", "hera") is None and run.calls == [["agent-deck", "remote", "sessions", h, "--json", "--with-errors"] for h in ("hera", "elsewhere")],
+           "deck: exact qualified listings only; even a grant to list a host never permits a pane probe")
 
 
 def test_unreadable_answers_are_unknown(d):
@@ -2587,6 +2631,7 @@ def section_deck(d):
     test_failed_host_marks_unknown(d)
     test_real_rows(d)
     test_one_call_per_host(d)
+    test_portable_routing(d)
     test_unreadable_answers_are_unknown(d)
     test_listed_says_whether_the_listing_held_the_member(d)
     test_a_runner_that_fails_marks_its_hosts_unknown(d)
@@ -6301,7 +6346,7 @@ def test_claude_md_runs_traffic_and_keeps_its_matters(d):
     ok(echo is not None and one[echo + 1:echo + 2] == [PRIVACY_BULLET] and sum(line == PRIVACY_BULLET for line in one) == 1,
        "docs: section 1 of CLAUDE.md holds the send log's privacy bullet, as pinned whole, right after the one on echoing peer text")
     files = [line for line in one if line.startswith("2. Files:")]
-    ok(len(files) == 1 and files[0].endswith("the helper lists file names and metadata for you, and you may too; the send log you read only through the helper."),
+    ok(len(files) == 1 and files[0].endswith("use only the supported helper for direct-mail metadata, never inspect other readers' archives; the send log you read only through the helper."),
        "docs: item 2 of section 1 of CLAUDE.md says that the steward reads the send log only through the helper")
     three = claude_section(t, 3)
     told = "you also read the members' records in agent-mail's send log: who mailed whom, when, the subject and the reply link, never a body"
@@ -6407,7 +6452,7 @@ def test_steward_text_gives_the_relay_label_as_pinned(d):
 # S3 of the agent inbox design: the steward text carries its version directly under its title, and at each fresh context a steward whose topic is not
 # closed merges that number into steward-state.json as text_version, which the agent inbox's gateway reads before it answers that steward's questions.
 # Version 1 is the first text with S2 and S3; each later change to the steward text under rollout decision 69 adds one.
-TEXT_VERSION_LINE = "Text version: 1"
+TEXT_VERSION_LINE = "Text version: 2"
 
 
 def test_claude_md_states_its_text_version(d):
@@ -7549,7 +7594,7 @@ def build_parser():
                                     "many more), then the counts (the posts to "
                                     "+CHANNEL by others than the steward that arrived since the last call, and the mail between members that no NOTE names) and, "
                                     "with --probe, the probe's word for "
-                                    "one member. A member whose host agent-deck could not list is unknown; one it does not list is not in agent-deck, and an "
+                                    "one member. A member whose host is not local or in STEWARD_REMOTE_HOSTS, or whose permitted host failed to answer, is unknown; one absent from a successful listing is not in agent-deck, and an "
                                     "archived one is archived. The steward's name is conductor- and the name of CONDUCTOR_DIR. The time of the call is kept in "
                                     "CONDUCTOR_DIR/steward-state.json as signals_last, with the file's other keys left as they are, and nothing else is written; "
                                     "a file that is not a JSON object, or a signals_last that is not a stamp or is in the future, is kept as steward-state.json.bad "
@@ -7564,7 +7609,7 @@ def build_parser():
     sg.add_argument("--run-fixture", metavar="FILE", help=argparse.SUPPRESS)  # for the self-test: a JSON object of the answers that fake_run gives
     pr = sub.add_parser("probe", help="say whether a member is waiting on John",
                         description="Print yes, no or unknown, and nothing else: whether the last response of the member NAME ends with a question. "
-                                    "The host is read from the Members table of the TOPIC.md in CONDUCTOR_DIR. Only a member on hera is asked; a member "
+                                    "The host is read from the Members table of the TOPIC.md in CONDUCTOR_DIR. Only a member on the local host is asked; a member "
                                     "on another host, a name TOPIC.md does not list, a command that fails, and a cut response whose footer is not the "
                                     "known one are unknown. A TOPIC.md that cannot be read is refused instead: status 2, a reason on stderr, nothing on stdout.")
     pr.add_argument("name", metavar="NAME")
