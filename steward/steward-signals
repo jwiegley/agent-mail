@@ -6474,8 +6474,9 @@ def test_claude_md_states_its_text_version(d):
 # Version 2 of the text (29a9a73b, 2026-12-06), on which version 3 stands: a steward runs on whatever host its conductor is on, so its text is not Hera's; its
 # helper is the one beside the text it reads, by no fixed path; it lists the sessions of its own host alone, and only the helper asks a remote for a listing,
 # and only one that John granted in the conductor's environment; and on a day when the helper is broken it gathers nothing by hand but its own host's
-# listing. Each rule is held by its telling phrases and not whole, so that its owner may reword it: what is pinned is what the rule says, and that what it
-# replaced is not back, a steward on hera, a helper by a path, a remote listing or a mailbox listing by the steward's own hand.
+# listing. Each rule is held by its telling phrases and not whole, so that its owner may reword it: what is pinned is what the rule says, and that the
+# instruction it replaced is not back, by that instruction's own words (OLD_HOST_OPENING and the three after it). No bare word is banned: the text may
+# name hera, the helper's path in its checkout, the remote listing command in a never, or `ls ~/Mailbox` in a never, and still pass.
 HOST_OPENING_PHRASES = ("agent-deck conductor running Claude Code", "`<host>` is the local short hostname")
 HOST_TEMPLATE_LINES = ("Steward: <steward> on <host>. Question prefix: <prefix>. Discord prefix: <name>:", "# +<channel> ledger (<steward> on <host>)",
                        "Files: <host>:<dir>/")
@@ -6485,27 +6486,34 @@ OWN_HOST_LISTING_PHRASES = ("`agent-deck list --json` only for members on your o
                             "Never change that grant")
 BROKEN_HELPER_PHRASES = ("keep filing", "For local members only", "all remote process states unknown", "Do not try a remote listing", "the send log by hand",
                          "probe anyone")
+OLD_HOST_OPENING = "running Claude Code on hera"  # version 1's opening
+OLD_HELPER_PATHS = ("run it by that path", "~/src/sys/agent-mail/steward/steward-signals", "~/src/agent-mail/steward/steward-signals")  # its helper, by a fixed path
+# its item 5, which gave the steward the remote listing command: the command and this purpose on one line
+OLD_LISTING_COMMAND, OLD_LISTING_PURPOSE = "agent-deck remote sessions", "to place a member (section 3) or on a day when the helper is broken"
+OLD_BROKEN_HELPER = "gather the same signals by hand"  # and what it did when the helper was broken
 
 
 def test_claude_md_keeps_the_host_routing_of_version_2(d):
     t = claude_md()
     lines = t.splitlines()
     opening = [line for line in lines if line.startswith("You are the steward of one agent-mail topic")]
-    ok(len(opening) == 1 and all(phrase in opening[0] for phrase in HOST_OPENING_PHRASES) and "hera" not in strip_code_and_template(t).lower(),
-       "docs: CLAUDE.md's opening has the steward a conductor running Claude Code on <host>, the local short hostname, and its prose names hera nowhere")
+    ok(len(opening) == 1 and all(phrase in opening[0] for phrase in HOST_OPENING_PHRASES) and OLD_HOST_OPENING.lower() not in t.lower(),
+       "docs: CLAUDE.md's opening has the steward a conductor running Claude Code on <host>, the local short hostname, and nowhere has it running on hera")
     ok(all(lines.count(each) == 1 for each in HOST_TEMPLATE_LINES) and sum(line.endswith(HOST_SUMMARY_END) for line in lines) == 1,
        "docs: CLAUDE.md's templates of TOPIC.md, the ledger and the digest and its example of the summary give the steward's host as <host>")
     helper = [line for line in t.split("\n## 1. ")[0].splitlines() if line.startswith("- `steward-signals` ")]
-    ok(len(helper) == 1 and all(phrase in helper[0] for phrase in HELPER_BESIDE_PHRASES) and "steward/steward-signals" not in t,
-       "docs: CLAUDE.md takes the helper from beside the resolved target of its own link, never from a checkout it guesses, and gives no fixed path to it")
+    ok(len(helper) == 1 and all(phrase in helper[0] for phrase in HELPER_BESIDE_PHRASES) and not any(old in t for old in OLD_HELPER_PATHS),
+       "docs: CLAUDE.md takes the helper from beside the resolved target of its own link, never from a checkout it guesses, and nowhere has it run by "
+       "a fixed path in a home directory")
     listing = [line for line in claude_section(t, 1).splitlines() if line.startswith("5. ")]
-    ok(len(listing) == 1 and all(phrase in listing[0] for phrase in OWN_HOST_LISTING_PHRASES) and "agent-deck remote" not in t,
+    permitted = [line for line in lines if OLD_LISTING_COMMAND in line and OLD_LISTING_PURPOSE in line]
+    ok(len(listing) == 1 and all(phrase in listing[0] for phrase in OWN_HOST_LISTING_PHRASES) and not permitted,
        "docs: item 5 of section 1 of CLAUDE.md lists the steward's own host alone and leaves a remote listing to the helper, for the hosts John permitted "
-       "in the conductor environment, and the text names no command that lists a remote")
+       "in the conductor environment, and no line gives the steward the remote listing command to place a member or for a day when the helper is broken")
     broken = [line for line in claude_section(t, 8).splitlines() if line.startswith("**When the helper is broken**")]
-    ok(len(broken) == 1 and all(phrase in broken[0] for phrase in BROKEN_HELPER_PHRASES) and "ls ~/Mailbox" not in t,
+    ok(len(broken) == 1 and all(phrase in broken[0] for phrase in BROKEN_HELPER_PHRASES) and OLD_BROKEN_HELPER not in t,
        "docs: when the helper is broken, section 8 of CLAUDE.md keeps the steward filing with its own host's listing alone: no remote listing, no mail "
-       "files or send log by hand, no probe, and no listing of the mailbox")
+       "files or send log by hand, no probe, and nowhere the same signals gathered by hand")
 
 
 # S4 of the agent inbox design (contracts C8.5): pause writes paused, the pause's UTC stamp, into steward-state.json, merged as every other key, and resume
@@ -7317,8 +7325,8 @@ def test_steward_readme_keeps_the_deployment_scope_of_version_2(d):
     ok(len(scope) == 1 and all(phrase in scope[0] for phrase in README_SCOPE_PHRASES),
        "docs: steward/README.md's deployment scope says that its procedures are Hera's and authorize no other host, that a local-only deployment leaves "
        "STEWARD_REMOTE_HOSTS unset so that no remote listing runs, and that a host not listed is unknown, not stopped")
-    grant = [line for line in before if "conductor launch environment" in line]
-    ok(len(scope) == 1 and len(grant) == 1 and before.index(grant[0]) > before.index(scope[0]) and all(phrase in grant[0] for phrase in README_GRANT_PHRASES),
+    grant = [line for line in before[before.index(scope[0]) + 1:] if all(phrase in line for phrase in README_GRANT_PHRASES)] if len(scope) == 1 else []
+    ok(len(grant) >= 1,
        "docs: steward/README.md grants a remote listing only by exact names in the conductor's launch environment, with no wildcard, no grant from the "
        "roster and no remote pane probe, defaults to no remote query, and has no running steward's environment changed without approval")
     opening = [line for line in before if line.startswith("A topic steward is")]
@@ -7342,22 +7350,30 @@ SPEC_VERSION_2_PHRASES = ("a steward that has read version 2", "and not 3 writes
 def spec_amendment_failures(checkout):
     """Why the conductors spec in the checkout CHECKOUT does not give S1 and S4 as version 3 of the steward text, one line for each reason, or [] when it
     does: a row of SPEC_VERSION_3_ROWS that is missing, there twice or without its words for version 3, the row of the records without its clause on a
-    steward that has read version 2 and not 3, and any place that gives the text's version 2 for either. It reads that one file and nothing else."""
-    text, wrong = read(os.path.join(checkout, CONDUCTORS_SPEC)), []
+    steward that has read version 2 and not 3, and one of the three rows that gives the text's version 2 for what it brings; the rest of the spec may speak
+    of version 2 as it likes. A checkout without the spec is one reason too. It reads that one file and nothing else."""
+    path, wrong = os.path.join(checkout, CONDUCTORS_SPEC), []
+    if not os.path.isfile(path):
+        return [f"the checkout has no {CONDUCTORS_SPEC}"]
+    text = read(path)
     for start, says in SPEC_VERSION_3_ROWS:
         rows = [line for line in text.splitlines() if line.startswith(start)]
         if len(rows) != 1:
             wrong.append(f"the spec has {len(rows)} rows that start {start}, not one")
-        elif says not in rows[0]:
+            continue
+        if says not in rows[0]:
             wrong.append(f"the row {start} does not say: {says}")
         elif "questions/" in start and not all(phrase in rows[0] for phrase in SPEC_VERSION_2_PHRASES):
             wrong.append(f"the row {start} does not say that a steward that has read version 2 and not 3 writes none")
-    if "text's version 2" in text:
-        wrong.append("the spec gives the text's version 2 for what version 3 brings")
+        if "text's version 2" in rows[0]:
+            wrong.append(f"the row {start} gives the text's version 2 for what version 3 brings")
     return wrong
 
 
 def test_the_conductors_spec_gives_s1_and_s4_as_version_3(d):
+    ok(os.path.isfile(os.path.join(REPO, CONDUCTORS_SPEC)),
+       f"docs: the conductors design spec is beside the helper, in its checkout, at {CONDUCTORS_SPEC}: the self-test reads the spec's three amendments, so "
+       "run it from a whole checkout")
     found = spec_amendment_failures(REPO)
     ok(found == [], "docs: the conductors spec's three amendments give paused and the question records as the text's version 3, none as version 2, and say "
                     f"that a steward that has read version 2 and not 3 writes no record (got {without_question_marks(repr(found))})")
@@ -7368,21 +7384,29 @@ def test_the_spec_check_catches_each_amendment_set_back_to_version_2(d):
     regressions = (  # (what, the text it changes, its replacement, how a reason that spec_amendment_failures must give starts)
         ("paused from version 2 in the row of steward-state.json", "from the text's version 3 `paused`", "from the text's version 2 `paused`",
          "the row | `steward-state.json` | does not say"),
-        ("the records added with version 2", "and landed 2026-12-08 as the text's version 3", "with the text's version 2",
+        ("the records added with version 2", "as the text's version 3", "with the text's version 2",
          "the row | `questions/<q-id>.json` | does not say: as the text's version 3"),
         ("paused written from version 2 in the row of pause and resume", "from the text's version 3 it writes `paused`", "from the text's version 2 it writes `paused`",
          "the row | Pause, resume | does not say"),
         ("the records' row silent on a steward that has read version 2 and not 3", "and not 3 writes none", "writes none",
          "the row | `questions/<q-id>.json` | does not say that a steward that has read version 2"),
-        ("version 2 given for the records beside version 3", "(added 2026-11-13 and landed", "(added 2026-11-13 with the text's version 2 and landed",
-         "the spec gives the text's version 2"),
+        ("version 2 given for the records beside version 3", "as the text's version 3", "with the text's version 2, as the text's version 3",
+         "the row | `questions/<q-id>.json` | gives the text's version 2"),
+        ("the spec gone from the checkout", None, None, "the checkout has no "),
         ("the row of the records gone", "| `questions/<q-id>.json` |", "| `question-records/<q-id>.json` |", "the spec has 0 rows that start | `questions/<q-id>.json` |"))
     for i, (what, old, new, reason) in enumerate(regressions):
         root = os.path.join(d, f"spec-{i}")
         os.makedirs(os.path.join(root, os.path.dirname(CONDUCTORS_SPEC)))
-        write(root, CONDUCTORS_SPEC, spec.replace(old, new, 1))
+        if old is not None:  # None: a checkout with the spec's directory and no spec
+            write(root, CONDUCTORS_SPEC, spec.replace(old, new, 1))
         found = spec_amendment_failures(root)
-        ok(spec.count(old) == 1 and any(f.startswith(reason) for f in found), f"docs: the spec check catches {what} (got {without_question_marks(repr(found))})")
+        ok((old is None or spec.count(old) == 1) and any(f.startswith(reason) for f in found),
+           f"docs: the spec check catches {what} (got {without_question_marks(repr(found))})")
+    described = spec.replace("\n## ", "\nThe text's version 2 is the revision that routes a steward's checks by host.\n\n## ", 1)
+    root = os.path.join(d, "spec-described")
+    os.makedirs(os.path.join(root, os.path.dirname(CONDUCTORS_SPEC)))
+    write(root, CONDUCTORS_SPEC, described)
+    ok(described != spec and spec_amendment_failures(root) == [], "docs: the spec check lets a sentence outside the three rows say what the text's version 2 is")
 
 
 def test_steward_readme_gives_the_join_line_for_a_steward(d):
@@ -7936,8 +7960,6 @@ def test_docs_checks_catch_each_pinned_regression(d):
          "docs: CLAUDE.md's opening has the steward a conductor running Claude Code on <host>"),
         ("the opening without what <host> is", "`<host>` is the local short hostname", "`<host>` is a host",
          "docs: CLAUDE.md's opening has the steward a conductor running Claude Code on <host>"),
-        ("a session on hera named in the prose", "\n## 4. ", "\nPlace a session on hera first.\n\n## 4. ",
-         "docs: CLAUDE.md's opening has the steward a conductor running Claude Code on <host>"),
         ("TOPIC.md's template with the steward on hera", "Steward: <steward> on <host>.", "Steward: <steward> on hera.", "docs: CLAUDE.md's templates of TOPIC.md"),
         ("the digest's files on hera", "Files: <host>:<dir>/", "Files: hera:~/.local/share/agent-deck/conductor/<name>/", "docs: CLAUDE.md's templates of TOPIC.md"),
         ("the summary's ledger on hera", " Ledger on <host>.", " Ledger on hera.", "docs: CLAUDE.md's templates of TOPIC.md"),
@@ -7951,14 +7973,14 @@ def test_docs_checks_catch_each_pinned_regression(d):
         ("a remote listing by the steward's own hand", "Only the helper may request", "You or the helper may request", "docs: item 5 of section 1 of CLAUDE.md lists"),
         ("a remote listing for a host that the roster names and John did not permit", "permitted in the conductor environment", "named in TOPIC.md",
          "docs: item 5 of section 1 of CLAUDE.md lists"),
-        ("the remote listing command back in the text", "\n## 2. ",
-         "\nOn a day when the helper is broken, run `agent-deck remote sessions <host> --json --with-errors`.\n\n## 2. ",
+        ("the remote listing command given back to the steward", "\n## 2. ",
+         f"\nRead-only: `{OLD_LISTING_COMMAND} <host> --json --with-errors`, {OLD_LISTING_PURPOSE} (section 8).\n\n## 2. ",
          "docs: item 5 of section 1 of CLAUDE.md lists"),
         ("a remote listing tried when the helper is broken", "Do not try a remote listing", "Try a remote listing, and do not",
          "docs: when the helper is broken, section 8 of CLAUDE.md keeps the steward filing"),
         ("the send log left out of what no hand reads when the helper is broken", "the send log by hand", "the member records by hand",
          "docs: when the helper is broken, section 8 of CLAUDE.md keeps the steward filing"),
-        ("the signals gathered by hand again when the helper is broken", "\n## 9. ", "\n```sh\nls ~/Mailbox | awk -F_ '$1 == \"<member>\"'\n```\n\n## 9. ",
+        ("the signals gathered by hand again when the helper is broken", "\n## 9. ", f"\nOn such a day, {OLD_BROKEN_HELPER}, names and metadata only.\n\n## 9. ",
          "docs: when the helper is broken, section 8 of CLAUDE.md keeps the steward filing"),
         # the fix round of the landing's review (2026-12-08): the agent inbox reads a record only where its gateway runs on the steward's host, and the
         # record is written on every host
@@ -8169,7 +8191,7 @@ def test_docs_checks_catch_each_regression_in_the_readme(d):
     size_said = next(iter(re.findall(r"CLAUDE\.md is about [0-9]+ KB\.", readme)), "CLAUDE.md is about N KB.")  # row 5's size, whatever it is now
     # the two paragraphs of the deployment scope, whole, however they are worded now, for the regressions that drop one
     scope_paragraph = next((line for line in readme.splitlines() if line.startswith("**Deployment scope.**")), "**Deployment scope.**")
-    grant_paragraph = next((line for line in readme.splitlines() if "conductor launch environment" in line), "conductor launch environment")
+    grant_paragraph = next((line for line in readme.splitlines() if README_GRANT_PHRASES[0] in line), README_GRANT_PHRASES[0])
     regressions = (  # (what, the text it changes, its replacement, how many of it, how the failure that docs_checks must list starts)
         # the second cycle's fess audit: the flag lost from one of the two setup commands only, the first, while the other keeps it
         ("-heartbeat-rules-md lost from one setup command only", "  -heartbeat-rules-md ~/src/sys/agent-mail/steward/HEARTBEAT_RULES.md \\\n", "", 1,
