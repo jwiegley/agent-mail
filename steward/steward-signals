@@ -6454,9 +6454,11 @@ def test_steward_text_gives_the_relay_label_as_pinned(d):
 
 # S3 of the agent inbox design: the steward text carries its version directly under its title, and at each fresh context a steward whose topic is not
 # closed merges that number into steward-state.json as text_version, which the agent inbox's gateway reads before it answers that steward's questions.
-# Version 1 is the first text with S2 and S3; each later change to the steward text under rollout decision 69 adds one. Version 2 is the text with S1, the
-# question records, and S4, the paused key (contracts C8.5 and C8.11).
-TEXT_VERSION_LINE = "Text version: 2"
+# Version 1 is the first text with S2 and S3; each later change to the steward text under rollout decision 69 adds one. Version 2 is the revision that
+# routes a steward's checks by host and by explicit grants (29a9a73b, 2026-12-06); it holds neither S1 nor S4, so a steward that has read version 2 and
+# not 3 writes no question record and no paused key. Version 3 is the text with S1, the question records, and S4, the paused key (contracts C8.5 and
+# C8.11), on top of version 2: the branch that built them on 2026-11-13 called its text version 2, and they landed as 3.
+TEXT_VERSION_LINE = "Text version: 3"
 
 
 def test_claude_md_states_its_text_version(d):
@@ -7205,26 +7207,29 @@ def test_steward_readme_matches_the_steward(d):
        f"(CLAUDE.md is {size} bytes, about {(size + 512) // 1024} KB; the README says {without_question_marks(repr(said))})")
 
 
-# What steward/README.md tells John of version 2 of the text (the agent inbox's phase 2D): the records among the steward's files, one sentence in section 5,
+# What steward/README.md tells John of version 3 of the text (the agent inbox's phase 2D): the records among the steward's files, one sentence in section 5
+# and one after it that says what version 2 was, the host-routing revision, under which a steward writes no record and no paused,
 # the record in rows 11 and 17 of the runbook, where his test steward shows that the call that writes it pages nothing, and questions/ in the clean-up
 # after day zero, so that day zero's records do not lie under the real topic. The branch's final review (2026-11-13, S-F): the same two rows give John
 # his check by hand of S4, that pause writes paused (row 11), that a fresh context keeps the pause and that resume removes the key (row 17), row 11 names
 # the directory it lists, and section 7 says that no row runs the reset of a new topic and how to see it on test-steward from one weekly run to the next.
-README_RECORD_SENTENCE = ("From version 2 of its text a steward also keeps a record of each question it opens, `questions/<q-id>.json` in its directory, "
+README_RECORD_SENTENCE = ("From version 3 of its text a steward also keeps a record of each question it opens, `questions/<q-id>.json` in its directory, "
                           "from which the agent inbox takes each option's consequence, the steward's recommendation, what the question blocks and whether "
                           "it is time-sensitive, and `pause` writes `paused` into its steward-state.json, which the agent inbox shows as Paused until "
                           "`resume` removes it.")
-README_ROW_11_RECORD = ("From version 2 of the steward's text, `jq -r '.line, .state' ~/.local/share/agent-deck/conductor/ingest-steward/questions/ingest-1.json` "
+README_VERSION_2_SENTENCE = ("Version 2 of the text is the revision that routes a steward's checks by host, and it brings neither: a steward that has read "
+                             "version 2 and not 3 writes no question record and no `paused`.")
+README_ROW_11_RECORD = ("From version 3 of the steward's text, `jq -r '.line, .state' ~/.local/share/agent-deck/conductor/ingest-steward/questions/ingest-1.json` "
                         "prints the line as paged and `open`, `ls -A ~/.local/share/agent-deck/conductor/ingest-steward/questions` shows no "
                         "`.ingest-1.json.tmp`, and Discord still shows the one page: the call that wrote the record pages nothing.")
 README_ROW_11_PAUSE = ("Then type `pause` in the steward's pane: it posts `STEWARD paused: mail each other directly`, and "
                        "`jq .paused ~/.local/share/agent-deck/conductor/ingest-steward/steward-state.json` prints the pause's stamp. Leave the steward "
                        "paused through row 17: it keeps filing and relaying, and rows 12 to 17 expect no NUDGE and no OFFER of it. |")
-README_ROW_17_RECORD = ("From version 2, `jq -c '.state, .closed' ~/.local/share/agent-deck/conductor/ingest-steward/questions/ingest-1.json` prints "
+README_ROW_17_RECORD = ("From version 3, `jq -c '.state, .closed' ~/.local/share/agent-deck/conductor/ingest-steward/questions/ingest-1.json` prints "
                         "`\"closed\"` and `{\"at\":\"<UTC>\",\"how\":\"john\",\"letter\":\"A\",\"decision\":\"D-<n>\"}`.")
 README_ROW_17_PAUSE = ("Then `agent-deck session command conductor-ingest-steward /clear`, and after the turn that a tick then starts (row 21 says what to do "
                        "when none starts), `jq '.paused, .text_version' ~/.local/share/agent-deck/conductor/ingest-steward/steward-state.json` prints the "
-                       "same stamp as at row 11 and `2`: a fresh context keeps the pause.",
+                       "same stamp as at row 11 and `3`: a fresh context keeps the pause.",
                        "Then type `resume`: the steward posts `STEWARD resumed`, and `jq .paused` of the same file prints `null`. |")
 README_RESET_BULLET = ("- **The reset of a new topic.** No row starts a second topic on a conductor that has closed one, and the clean-up after day zero moves "
                        "steward-state.json away, so the reset of CLAUDE.md section 3, which removes `paused` and every file under `questions/` when a new "
@@ -7240,7 +7245,9 @@ def test_steward_readme_tells_john_of_the_records(d):
     files = [s for s in sentences(r) if s.startswith("A steward keeps its own files in")]
     ok(len(files) == 1 and "steward-state.json, `log/`, `metrics/` and `questions/`, beside its POLICY.md" in files[0],
        "docs: steward/README.md lists questions/ among the steward's files")
-    ok(r.count(README_RECORD_SENTENCE) == 1, "docs: steward/README.md section 5 says what version 2 of the text adds for the agent inbox, the records and paused, once")
+    ok(r.count(README_RECORD_SENTENCE) == 1, "docs: steward/README.md section 5 says what version 3 of the text adds for the agent inbox, the records and paused, once")
+    ok(r.count(" ".join((README_RECORD_SENTENCE, README_VERSION_2_SENTENCE, "An answer sent while"))) == 1 and r.count(README_VERSION_2_SENTENCE) == 1,
+       "docs: steward/README.md section 5 says right after it that a steward on version 2, the host-routing revision, writes no question record and no paused")
     rows = [line for line in r.splitlines() if line.startswith(("| 11. ", "| 17. "))]
     ok(len(rows) == 2 and rows[0].endswith(" ".join(("", README_ROW_11_RECORD, README_ROW_11_PAUSE)))
        and rows[1].endswith(" ".join(("", README_ROW_17_RECORD, *README_ROW_17_PAUSE))),
@@ -7792,8 +7799,11 @@ def test_docs_checks_catch_each_pinned_regression(d):
          "docs: section 9 of CLAUDE.md puts the record's lines last"),
         ("an example record that C8.11 refuses", "\"recommended\": \"A\",", "\"recommended\": \"C\",", "docs: the example's record is the one this helper checks"),
         ("a closed example without its decision", ", \"decision\": \"D-2\"}`.", "}`.", "docs: section 9 of CLAUDE.md puts the record's lines last"),
-        # Phase 2D of the agent inbox (contracts C8.5 and C8.11): S1 and S4 are one change of the text and its version 2
+        # Phase 2D of the agent inbox (contracts C8.5 and C8.11): S1 and S4 are one change of the text and its version 3; 2 is the number of the
+        # host-routing revision, under which a steward writes no record
         ("the text's version left at 1", f"# Topic steward\n{TEXT_VERSION_LINE}\n", "# Topic steward\nText version: 1\n",
+         "docs: CLAUDE.md gives its text version directly under its title"),
+        ("the text's version left at 2, the host-routing revision's", f"# Topic steward\n{TEXT_VERSION_LINE}\n", "# Topic steward\nText version: 2\n",
          "docs: CLAUDE.md gives its text version directly under its title"),
         # The final review of the phase 2D branch (2026-11-13), S-A: at the 4-hour line `ask` and each option's `text` follow the line as the 4-hour
         # form words it, `line` is the line as the pane shows it once the turn's final text is printed, and `ask` and the options' words are that
@@ -8051,11 +8061,13 @@ def test_docs_checks_catch_each_regression_in_the_readme(d):
         # S3 of the agent inbox design (John's answer 3, 2026-11-07): each planted relay of the runbook carries the label that names the app
         ("the old label in a planted relay", f"by: {RELAY_LABEL}, %s", f"by: {OLD_RELAY_LABEL}, %s", 1,
          "docs: CLAUDE.md, WORKER.md and the READMEs give the relay label as pinned"),
-        # Phase 2D of the agent inbox (contracts C8.5 and C8.11): what the README tells John of version 2 of the text, the records among the steward's
+        # Phase 2D of the agent inbox (contracts C8.5 and C8.11): what the README tells John of version 3 of the text, the records among the steward's
         # files, section 5's sentence, the record in rows 11 and 17 of the runbook, and questions/ in the clean-up after day zero
         ("questions/ left out of the steward's files", "`log/`, `metrics/` and `questions/`, beside", "`log/` and `metrics/`, beside", 1,
          "docs: steward/README.md lists questions/"),
-        ("version 2 left out of section 5", " " + README_RECORD_SENTENCE, "", 1, "docs: steward/README.md section 5 says what version 2"),
+        ("version 3 left out of section 5", " " + README_RECORD_SENTENCE, "", 1, "docs: steward/README.md section 5 says what version 3"),
+        ("section 5 silent on a steward that has read version 2 and not 3", " " + README_VERSION_2_SENTENCE, "", 1,
+         "docs: steward/README.md section 5 says right after it that a steward on version 2"),
         ("row 11 no longer checking the record", " " + README_ROW_11_RECORD, "", 1, "docs: rows 11 and 17 of the runbook check the question's record"),
         ("row 17 no longer checking the closed record", " " + README_ROW_17_RECORD, "", 1, "docs: rows 11 and 17 of the runbook check the question's record"),
         # the final review of the phase 2D branch (2026-11-13), S-F: John's check by hand of S4 in the same two rows, row 11's directory by its

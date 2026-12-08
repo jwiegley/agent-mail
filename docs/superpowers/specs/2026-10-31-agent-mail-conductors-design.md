@@ -287,8 +287,8 @@ John then types the topic's purpose and the member list in the steward's pane (6
 | `SENT.log` | two phases: `intent <seq> <UTC> <to> <subject> <body-sha>` before each send, `sent <seq> <id>` after; kept 31 days | steward |
 | `RECEIVED.log` | every delivered id, once, appended right after each receive and before filing; an id already there marks a post delivered again, which is not filed again **[John 34]** | steward |
 | `metrics/<UTC date>.json` | the counters in 6.10 | steward, through the signals helper |
-| `steward-state.json` | `last_turn`, `next_tick`, `last_digest`, `last_summary_post`, nudges and offers per worker, default deadlines, and from the text's version 2 `paused`, the stamp of John's `pause` (amended 2026-11-13; agent inbox contracts C8.5); not agent-deck's `state.json` schema | steward |
-| `questions/<q-id>.json` | one record for each question the steward opens, which the agent inbox reads: seventeen keys, written whole to a temporary file and renamed in the closing call (added 2026-11-13 with the text's version 2; agent inbox contracts C8.11) | steward |
+| `steward-state.json` | `last_turn`, `next_tick`, `last_digest`, `last_summary_post`, nudges and offers per worker, default deadlines, and from the text's version 3 `paused`, the stamp of John's `pause` (amended 2026-11-13, and numbered 3 at its landing on 2026-12-08; agent inbox contracts C8.5); not agent-deck's `state.json` schema | steward |
+| `questions/<q-id>.json` | one record for each question the steward opens, which the agent inbox reads: seventeen keys, written whole to a temporary file and renamed in the closing call (added 2026-11-13 and landed 2026-12-08 as the text's version 3; a steward that has read version 2, the revision of 2026-12-06 that routes its checks by host, and not 3 writes none; agent inbox contracts C8.11) | steward |
 | `log/<UTC date>.md` | one line per event, kept 14 days | steward |
 
 **Waking.** Three paths start a turn; the steward depends only on the first two.
@@ -441,7 +441,7 @@ Files: hera:~/.local/share/agent-deck/conductor/ingest-steward/
 | Add or drop a member | `add <name>`, `drop <name>` | invitation, or a handoff request and orphaned items offered to others |
 | Seed work | edit `BACKLOG.md` | items appear as `unclaimed` at the next tick |
 | Answer, rate | `<q-id> <letter>`, `rate <id> useful` | 6.7 |
-| Pause, resume | `pause`, `resume` | the steward posts "paused: mail each other directly", stops nudging and offering, keeps filing; from the text's version 2 it writes `paused` into steward-state.json, which `resume` removes (amended 2026-11-13) |
+| Pause, resume | `pause`, `resume` | the steward posts "paused: mail each other directly", stops nudging and offering, keeps filing; from the text's version 3 it writes `paused` into steward-state.json, which `resume` removes (amended 2026-11-13, and numbered 3 at its landing on 2026-12-08) |
 | See the pattern | `cat ~/.local/share/agent-deck/conductor/*-steward/STATUS`; open `LEDGER.md`; `digest` | |
 | See or undo a decision | open `DECISIONS.md`; `D-<n> undo` | the steward reverses what it can by mail and records the undo |
 | Change thresholds | edit the conductor's `POLICY.md` | read at the next turn |
